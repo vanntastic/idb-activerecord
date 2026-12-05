@@ -6,6 +6,7 @@ import type { Database } from './database.js';
 import type { ActiveRecord } from './activerecord.js';
 import type { TableSchema, ColumnDef, IndexDef } from './sync-adapter.js';
 import type { ERDDocument } from './erd.js';
+import { normalizeModelIndexes } from './model-schema.js';
 
 export interface SchemaExportOptions {
   /** Include sync metadata columns: updatedAt, version, deleted_at, owner_id */
@@ -249,20 +250,17 @@ export function modelToTableSchema(
   // Process indexes
   const indexes: IndexDef[] = [];
   const rawIndexes = (model as any).indexes;
-  if (Array.isArray(rawIndexes)) {
-    for (const idx of rawIndexes) {
-      if (!idx.columns || !Array.isArray(idx.columns) || idx.columns.length === 0) continue;
-      for (const col of idx.columns) {
-        assertIdentifier(col, 'index column name');
-      }
-      const idxName = idx.name || `idx_${tableName}_${idx.columns.join('_')}`;
-      assertIdentifier(idxName, 'index name');
-      indexes.push({
-        name: idxName,
-        columns: [...idx.columns],
-        unique: Boolean(idx.unique)
-      });
+  for (const idx of normalizeModelIndexes(rawIndexes, tableName)) {
+    const columns = Array.isArray(idx.keyPath) ? idx.keyPath : [idx.keyPath];
+    for (const col of columns) {
+      assertIdentifier(col, 'index column name');
     }
+    assertIdentifier(idx.name, 'index name');
+    indexes.push({
+      name: idx.name,
+      columns: [...columns],
+      unique: idx.unique
+    });
   }
 
   // Deterministic columns: id first, then alphabetical by column name

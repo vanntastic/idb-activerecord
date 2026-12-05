@@ -11,6 +11,7 @@ import {
   exportSchemaToSQL,
   type SchemaExportOptions
 } from './schema-export.js';
+import { normalizeModelIndexes } from './model-schema.js';
 
 export interface ERDColumn {
   name: string;
@@ -121,6 +122,34 @@ function toTsType(type: string): string {
     default:
       return 'string';
   }
+}
+
+function toSingleQuotedString(value: string): string {
+  return `'${value
+    .replace(/\\/g, '\\\\')
+    .replace(/'/g, "\\'")
+    .replace(/\r/g, '\\r')
+    .replace(/\n/g, '\\n')}'`;
+}
+
+function toPropertyKey(name: string): string {
+  return /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name) ? name : toSingleQuotedString(name);
+}
+
+function toValueLiteral(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value === 'string') return toSingleQuotedString(value);
+  if (typeof value === 'number' || typeof value === 'boolean' || value === null) {
+    return JSON.stringify(value);
+  }
+  if (typeof value === 'object') {
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -244,18 +273,16 @@ export function generateERD(
     // Check indexes
     const indexes: ERDIndex[] = [];
     const rawIndexes = (m as any).indexes;
-    if (Array.isArray(rawIndexes)) {
-      for (const idx of rawIndexes) {
-        if (!idx.columns || idx.columns.length === 0) continue;
-        indexes.push({
-          name: idx.name,
-          columns: [...idx.columns],
-          unique: Boolean(idx.unique)
-        });
-        if (idx.unique && idx.columns.length === 1) {
-          const col = colList.find(c => c.name === idx.columns[0]);
-          if (col) col.unique = true;
-        }
+    for (const idx of normalizeModelIndexes(rawIndexes, tableName)) {
+      const columns = Array.isArray(idx.keyPath) ? [...idx.keyPath] : [idx.keyPath];
+      indexes.push({
+        name: idx.name,
+        columns,
+        unique: idx.unique
+      });
+      if (idx.unique && columns.length === 1) {
+        const col = colList.find(c => c.name === columns[0]);
+        if (col) col.unique = true;
       }
     }
 
@@ -816,28 +843,48 @@ export function generateModels(
     // Columns
     if (entity.columns.length > 0) {
       lines.push('');
-      lines.push(`  static columns = [`);
+      lines.push(`  static columns = {`);
       for (const col of entity.columns) {
-        const props = [
-          `name: '${col.name}'`,
-          `type: '${col.type}'`
-        ];
+        const props = [`type: ${toSingleQuotedString(col.type)}`];
         if (col.primaryKey) props.push('primaryKey: true');
-        if (col.nullable === false && !col.primaryKey) props.push('nullable: false');
-        if (col.unique && !col.primaryKey) props.push('unique: true');
-        lines.push(`    { ${props.join(', ')} },`);
+        if (col.nullable === false) props.push('nullable: false');
+        if (col.default !== undefined) {
+          const defaultLiteral = toValueLiteral(col.default);
+          if (defaultLiteral !== undefined) props.push(`default: ${defaultLiteral}`);
+        }
+        lines.push(`    ${toPropertyKey(col.name)}: { ${props.join(', ')} },`);
       }
-      lines.push(`  ];`);
+      lines.push(`  };`);
     }
 
     // Indexes
-    if (entity.indexes && entity.indexes.length > 0) {
+    const modelIndexes = (entity.indexes ?? []).filter(
+      idx => Array.isArray(idx.columns) && idx.columns.length > 0
+    );
+    for (const col of entity.columns) {
+      if (!col.unique || col.primaryKey) continue;
+      const alreadyIndexed = modelIndexes.some(
+        idx => idx.unique && idx.columns.length === 1 && idx.columns[0] === col.name
+      );
+      if (!alreadyIndexed) {
+        modelIndexes.push({ columns: [col.name], unique: true });
+      }
+    }
+
+    if (modelIndexes.length > 0) {
       lines.push('');
       lines.push(`  static indexes = [`);
-      for (const idx of entity.indexes) {
-        const colsStr = idx.columns.map(c => `'${c}'`).join(', ');
-        const props = [`columns: [${colsStr}]`];
-        if (idx.name) props.push(`name: '${idx.name}'`);
+      for (const idx of modelIndexes) {
+        const columns = idx.columns.filter(c => typeof c === 'string' && c.length > 0);
+        if (columns.length === 0) continue;
+        const keyPath = columns.length === 1
+          ? toSingleQuotedString(columns[0])
+          : `[${columns.map(toSingleQuotedString).join(', ')}]`;
+        const name = idx.name || `idx_${tableName}_${columns.join('_')}`;
+        const props = [
+          `name: ${toSingleQuotedString(name)}`,
+          `keyPath: ${keyPath}`
+        ];
         if (idx.unique) props.push('unique: true');
         lines.push(`    { ${props.join(', ')} },`);
       }

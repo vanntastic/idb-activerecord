@@ -5,6 +5,7 @@ import { SyncAdapter, SyncResult, ConflictStrategy, IndexDef } from './sync-adap
 import { ActiveRecord, ActiveRecordDefaults } from './activerecord.js';
 import { StorageAdapter } from './storage-adapter.js';
 import { TursoAdapter } from './adapters/turso-adapter.js';
+import { normalizeModelIndexes } from './model-schema.js';
 
 export interface AutoSyncOptions {
   debounceMs?: number;
@@ -186,7 +187,7 @@ export class Database {
       // Ensure stores for all registered models
       for (const [tableName, model] of this.models) {
         const declaredCols = model?.getColumnDefs?.() ?? undefined;
-        const indexes = model?.indexes;
+        const indexes = normalizeModelIndexes(model?.indexes, tableName);
         await this.storage.ensureStore(tableName, {
           columns: declaredCols,
           indexes
@@ -312,11 +313,9 @@ export class Database {
         });
 
         // Add indexes if defined
-        if (model.indexes) {
-          model.indexes.forEach((index: any) => {
-            store.createIndex(index.name, index.keyPath, {
-              unique: index.unique || false
-            });
+        for (const index of normalizeModelIndexes(model.indexes, tableName)) {
+          store.createIndex(index.name, index.keyPath, {
+            unique: index.unique
           });
         }
       }
@@ -482,10 +481,10 @@ export class Database {
       if (declared && declared.length > 0) opts.columns = declared;
     }
     if (!opts.indexes && model?.indexes && Array.isArray(model.indexes)) {
-      opts.indexes = model.indexes.map((idx: any): IndexDef => ({
-        name: idx.name || `idx_${table}_${Array.isArray(idx.keyPath) ? idx.keyPath.join('_') : idx.keyPath}`,
-        columns: Array.isArray(idx.keyPath) ? idx.keyPath : [idx.keyPath],
-        unique: Boolean(idx.unique)
+      opts.indexes = normalizeModelIndexes(model.indexes, table).map((idx): IndexDef => ({
+        name: idx.name,
+        columns: Array.isArray(idx.keyPath) ? [...idx.keyPath] : [idx.keyPath],
+        unique: idx.unique
       }));
     }
     return opts;

@@ -2,7 +2,7 @@
 
 export interface ModelConfig {
   tableName: string;
-  indexes?: Array<{ name: string; keyPath: string; unique?: boolean }>;
+  indexes?: Array<{ name: string; keyPath: string | string[]; unique?: boolean }>;
   belongsTo?: Record<string, any>;
   hasMany?: Record<string, any>;
   beforeCreate?: (record: any) => void;

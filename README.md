@@ -489,6 +489,8 @@ class User extends ActiveRecord {
 }
 ```
 
+Use an array `keyPath` for composite indexes, such as `{ name: 'name_age_index', keyPath: ['name', 'age'] }`.
+
 **Adding a new model later** — just register it and reconnect. `Database` probes the existing schema, detects the missing store, and runs an upgrade automatically:
 
 ```typescript

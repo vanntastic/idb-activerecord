@@ -103,15 +103,15 @@ export class User extends ActiveRecord<User> {
   static tableName = 'users';
   static enableSync = true;
 
-  static columns = [
-    { name: 'id', type: 'string', primaryKey: true },
-    { name: 'name', type: 'string' },
-    { name: 'email', type: 'string', unique: true },
-    { name: 'createdAt', type: 'datetime' },
-  ];
+  static columns = {
+    id: { type: 'string', primaryKey: true, nullable: false },
+    name: { type: 'string' },
+    email: { type: 'string' },
+    createdAt: { type: 'datetime' },
+  };
 
   static indexes = [
-    { columns: ['email'], unique: true },
+    { name: 'idx_users_email', keyPath: 'email', unique: true },
   ];
 
   static hasMany = {
@@ -124,6 +124,8 @@ export class User extends ActiveRecord<User> {
   declare createdAt?: Date | string;
 }
 ```
+
+Generated models use the runtime schema shapes directly: `columns` is an object keyed by column name, and `indexes` use `keyPath` (a string for single-column indexes or an array for composite indexes).
 
 ### Documentation Workflow (Models → ERD)
 
