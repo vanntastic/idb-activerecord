@@ -44,7 +44,8 @@ describe('Atomic Push Transactions', () => {
       expect(result.pushed).toBe(2);
       expect(batchSpy).toHaveBeenCalledTimes(1);
       const batchArg = batchSpy.mock.calls[0][0];
-      expect(batchArg).toHaveLength(2);
+      expect(batchArg).toHaveLength(3);
+      expect(batchArg[0].sql).toContain('__sync_sequences');
       expect(batchSpy.mock.calls[0][1]).toBe('write');
     });
 

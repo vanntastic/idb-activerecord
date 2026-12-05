@@ -13,7 +13,7 @@ import {
 import { ActiveRecord } from './activerecord.js';
 
 const SYNC_META_FIELDS = new Set([
-  'id', 'updatedAt', 'version', 'deleted_at', 'owner_id', '_version', '_deletedAt'
+  'id', 'updatedAt', 'version', 'deleted_at', 'owner_id', 'sync_seq', '_version', '_deletedAt'
 ]);
 
 // Sync protocol meta columns — declared client-side so any backend that
@@ -23,7 +23,8 @@ const SYNC_META_COLUMNS: ColumnDef[] = [
   { name: 'updatedAt', type: 'datetime', nullable: false, default: '' },
   { name: 'version', type: 'integer', nullable: false, default: 1 },
   { name: 'deleted_at', type: 'datetime', nullable: true },
-  { name: 'owner_id', type: 'string', nullable: true, default: 'demo' }
+  { name: 'owner_id', type: 'string', nullable: true, default: 'demo' },
+  { name: 'sync_seq', type: 'integer', nullable: false, default: 0 }
 ];
 
 export interface SyncMeta {
@@ -31,6 +32,7 @@ export interface SyncMeta {
   lastPushAt: string | null;
   lastPullAt: string | null;
   lastSyncCursor: string | null;
+  lastSyncSeq?: number;
   syncedRecordIds?: string[];
 }
 
@@ -95,6 +97,7 @@ export class SyncEngine {
           lastPushAt: null,
           lastPullAt: null,
           lastSyncCursor: null,
+          lastSyncSeq: 0,
           syncedRecordIds: []
         });
       };
@@ -264,11 +267,15 @@ export class SyncEngine {
       (adapter.state?.lastPullAt ? adapter.state.lastPullAt.toISOString() : null) ||
       new Date().toISOString();
 
-    await this.setSyncMeta(table, {
+    const metaUpdates: Partial<SyncMeta> = {
       lastPushAt: new Date().toISOString(),
       lastPullAt: pullTimestamp,
       lastSyncCursor: (remoteRecords as any).cursor ?? null
-    });
+    };
+    if (typeof (remoteRecords as any).serverSeq === 'number') {
+      metaUpdates.lastSyncSeq = (remoteRecords as any).serverSeq;
+    }
+    await this.setSyncMeta(table, metaUpdates);
 
     onProgress('Sync complete.');
     return result;
@@ -371,6 +378,7 @@ export class SyncEngine {
     let page = 0;
     let cursor: string | undefined = undefined;
     let latestServerTime: string | null = null;
+    let latestServerSeq: number | null = null;
     let latestCursor: string | null = meta.lastSyncCursor ?? null;
     let completed = false;
     let incomplete = false;
@@ -380,6 +388,7 @@ export class SyncEngine {
       const query: SyncQuery = {
         table,
         since: meta.lastPullAt ? new Date(meta.lastPullAt) : undefined,
+        sinceSeq: meta.lastSyncSeq ?? 0,
         cursor,
         limit: pageSize,
         includeDeleted: true // sync must see tombstones to propagate deletions
@@ -395,6 +404,9 @@ export class SyncEngine {
       const respServerTime = (response as any).serverTime;
       if (respServerTime) {
         latestServerTime = respServerTime;
+      }
+      if (typeof (response as any).serverSeq === 'number') {
+        latestServerSeq = (response as any).serverSeq;
       }
       if (respCursor) {
         latestCursor = respCursor;
@@ -456,6 +468,7 @@ export class SyncEngine {
     }
 
     (allRecords as any).serverTime = latestServerTime;
+    (allRecords as any).serverSeq = latestServerSeq;
     (allRecords as any).cursor = latestCursor;
 
     return allRecords;

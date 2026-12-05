@@ -16,12 +16,35 @@ async function makeAdapter() {
     { name: 'version', type: 'integer', nullable: false, default: 1 },
     { name: 'deleted_at', type: 'datetime', nullable: true },
     { name: 'owner_id', type: 'string', nullable: true, default: 'demo' },
+    { name: 'sync_seq', type: 'integer', nullable: false, default: 0 },
     { name: 'title', type: 'string', nullable: false }
   ]);
   return { db, adapter };
 }
 
 describe('tenant isolation against real SQLite upserts', () => {
+  sqliteIt('uses monotonic server commit sequences so offline client timestamps cannot hide pushes', async () => {
+    const { adapter } = await makeAdapter();
+    const oldClientTime = '2020-01-01T00:00:00.000Z';
+
+    await adapter.push([
+      { id: 'first', title: 'first', _version: 1, owner_id: 'alice', updatedAt: oldClientTime } as any
+    ], { table: 'tasks' });
+    const firstPull = await adapter.pull<any>({ table: 'tasks', sinceSeq: 0, includeDeleted: true });
+    expect(firstPull.map(r => r.id)).toEqual(['first']);
+    const watermark = (firstPull as any).serverSeq;
+    expect(watermark).toBe(1);
+
+    await adapter.push([
+      { id: 'offline-edit', title: 'offline edit', _version: 1, owner_id: 'alice', updatedAt: oldClientTime } as any
+    ], { table: 'tasks' });
+    const secondPull = await adapter.pull<any>({ table: 'tasks', sinceSeq: watermark, includeDeleted: true });
+    expect(secondPull.map(r => r.id)).toEqual(['offline-edit']);
+    expect((secondPull as any).serverSeq).toBe(2);
+    expect(secondPull[0].updatedAt).toBe(oldClientTime);
+    await adapter.disconnect();
+  });
+
   sqliteIt('does not overwrite another tenant row even when the client inflates _version', async () => {
     const { db, adapter } = await makeAdapter();
     await adapter.push([

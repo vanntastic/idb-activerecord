@@ -47,12 +47,13 @@ export interface SyncServerRoutes {
 
 const TABLE_RE = /^[a-z_][a-z0-9_]*$/i;
 
-function sendJson(res: http.ServerResponse, status: number, data: unknown): void {
+function sendJson(res: http.ServerResponse, status: number, data: unknown, extraHeaders: Record<string, string> = {}): void {
   res.writeHead(status, {
     'Content-Type': 'application/json',
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-API-Key'
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-API-Key',
+    ...extraHeaders
   });
   res.end(JSON.stringify(data));
 }
@@ -230,14 +231,21 @@ export class SyncServer {
         return sendJson(res, 400, { error: 'Invalid since parameter' });
       }
       const includeDeleted = url.searchParams.get('include_deleted') === 'true';
+      const sinceSeqParam = url.searchParams.get('since_seq');
+      const sinceSeq = sinceSeqParam !== null ? Number(sinceSeqParam) : undefined;
+      if (sinceSeq !== undefined && (!Number.isInteger(sinceSeq) || sinceSeq < 0)) {
+        return sendJson(res, 400, { error: 'Invalid since_seq parameter' });
+      }
       try {
         const rows = await this.adapter.pull({
           table: tableMatch,
           since: since ? new Date(since) : undefined,
+          sinceSeq,
           where: ownerId ? { owner_id: ownerId } : undefined,
           includeDeleted
         });
-        return sendJson(res, 200, rows);
+        const serverSeq = typeof (rows as any).serverSeq === 'number' ? (rows as any).serverSeq : 0;
+        return sendJson(res, 200, rows, { 'X-Sync-Seq': String(serverSeq) });
       } catch (err) {
         console.error('Error pulling records:', err);
         return sendJson(res, 500, { error: 'Internal server error' });

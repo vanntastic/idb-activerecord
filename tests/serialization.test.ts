@@ -10,6 +10,18 @@ class MockSqliteMemoryDriver {
   execute({ sql, args = [] }: { sql: string; args?: unknown[] }) {
     const trimmed = sql.trim();
 
+    if (/^CREATE TABLE IF NOT EXISTS __sync_sequences/i.test(trimmed)) {
+      return { rows: [], rowsAffected: 0, columns: [] };
+    }
+
+    if (/^INSERT INTO __sync_sequences/i.test(trimmed)) {
+      return { rows: [], rowsAffected: 1, columns: [] };
+    }
+
+    if (/^SELECT value FROM __sync_sequences/i.test(trimmed)) {
+      return { rows: [{ value: 1 }], rowsAffected: 0, columns: ['value'] };
+    }
+
     if (/^SELECT name FROM sqlite_master WHERE type='table'/i.test(trimmed)) {
       const name = String(args[0]);
       return { rows: this.tables.has(name) ? [{ name }] : [], rowsAffected: 0, columns: ['name'] };

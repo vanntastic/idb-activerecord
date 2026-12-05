@@ -50,7 +50,7 @@ export interface SQLiteAdapterConfig extends AdapterConfig {
 }
 
 // SQL columns reserved for sync meta — excluded from user-column discovery.
-const META_COLS = new Set(['id', 'updatedAt', 'version', 'deleted_at', 'owner_id']);
+const META_COLS = new Set(['id', 'updatedAt', 'version', 'deleted_at', 'owner_id', 'sync_seq']);
 
 /**
  * SQLite (node:sqlite) sync adapter.
@@ -140,6 +140,35 @@ export class SQLiteAdapter extends BaseAdapter {
     if (!this.client) throw new Error('Client not connected');
     const stmt = this.client.prepare(sql);
     return stmt.all(...params) as R[];
+  }
+
+
+  private async ensureSyncSequenceTable(): Promise<void> {
+    await this.exec(
+      'CREATE TABLE IF NOT EXISTS __sync_sequences (table_name TEXT PRIMARY KEY, value INTEGER NOT NULL)'
+    );
+  }
+
+  private async currentSyncSeq(table: string): Promise<number> {
+    await this.ensureSyncSequenceTable();
+    const rows = await this.queryAll<{ value: number }>(
+      'SELECT value FROM __sync_sequences WHERE table_name = ?',
+      [table]
+    );
+    return Number(rows[0]?.value ?? 0);
+  }
+
+  private async advanceSyncSeq(table: string): Promise<void> {
+    await this.exec(
+      `INSERT INTO __sync_sequences (table_name, value) VALUES (?, 1)
+       ON CONFLICT(table_name) DO UPDATE SET value = value + 1`,
+      [table]
+    );
+  }
+
+  private syncSeqExpression(table: string): string {
+    const literal = table.replace(/'/g, "''");
+    return `(SELECT value FROM __sync_sequences WHERE table_name = '${literal}')`;
   }
 
   private resolveHttpUrl(endpoint: string): URL {
@@ -274,6 +303,9 @@ export class SQLiteAdapter extends BaseAdapter {
           await this.exec(
             `ALTER TABLE ${safeTable} ADD COLUMN ${this.columnSql(col)}`
           );
+          if (col.name === 'sync_seq') {
+            await this.exec(`UPDATE ${safeTable} SET sync_seq = 0 WHERE sync_seq IS NULL`);
+          }
         }
       }
     }
@@ -311,6 +343,7 @@ export class SQLiteAdapter extends BaseAdapter {
       if (this.useHttp) {
         const queryParams: Record<string, string> = {};
         if (query.cursor) queryParams.cursor = query.cursor;
+        else if (query.sinceSeq !== undefined) queryParams.since_seq = String(query.sinceSeq);
         else if (query.since) queryParams.since = query.since.toISOString();
         if (query.where) {
           for (const [k, v] of Object.entries(query.where)) {
@@ -332,6 +365,7 @@ export class SQLiteAdapter extends BaseAdapter {
         const rows = rawRows as T[];
         Object.defineProperties(rows, {
           serverTime: { value: serverTime, writable: true, configurable: true, enumerable: false },
+          serverSeq: { value: Number(headers?.get?.('x-sync-seq') || (body && body.serverSeq) || 0), writable: true, configurable: true, enumerable: false },
           cursor: { value: cursor, writable: true, configurable: true, enumerable: false },
           hasMore: { value: hasMore, writable: true, configurable: true, enumerable: false }
         });
@@ -339,27 +373,38 @@ export class SQLiteAdapter extends BaseAdapter {
         return rows;
       }
 
+      const info = await this.queryAll<{ name: string; type: string }>(
+        `PRAGMA table_info(${this.identifier(query.table)})`
+      );
+      const hasSyncSeq = info.some(c => c.name === 'sync_seq');
+      const serverSeq = hasSyncSeq ? await this.currentSyncSeq(query.table) : 0;
+      const seqColumn = 'COALESCE(sync_seq, 0)';
       const conditions: string[] = [];
       const params: unknown[] = [];
 
       if (query.cursor) {
-        let cursorParsed: { updatedAt: string; id: string } | null = null;
+        let raw = query.cursor;
         try {
-          const raw = typeof atob === 'function' ? atob(query.cursor) : Buffer.from(query.cursor, 'base64').toString('utf-8');
-          if (raw.includes('__')) {
-            const idx = raw.indexOf('__');
-            cursorParsed = { updatedAt: raw.slice(0, idx), id: raw.slice(idx + 2) };
-          }
-        } catch {
-          if (query.cursor.includes('__')) {
-            const idx = query.cursor.indexOf('__');
-            cursorParsed = { updatedAt: query.cursor.slice(0, idx), id: query.cursor.slice(idx + 2) };
+          raw = typeof atob === 'function' ? atob(query.cursor) : Buffer.from(query.cursor, 'base64').toString('utf-8');
+        } catch {}
+        const idx = raw.indexOf('__');
+        if (idx >= 0) {
+          const cursorValue = raw.slice(0, idx);
+          const cursorId = raw.slice(idx + 2);
+          if (hasSyncSeq) {
+            const cursorSeq = Number(cursorValue);
+            if (Number.isFinite(cursorSeq)) {
+              conditions.push(`(${seqColumn} > ? OR (${seqColumn} = ? AND id > ?))`);
+              params.push(cursorSeq, cursorSeq, cursorId);
+            }
+          } else {
+            conditions.push(`(updatedAt > ? OR (updatedAt = ? AND id > ?))`);
+            params.push(cursorValue, cursorValue, cursorId);
           }
         }
-        if (cursorParsed) {
-          conditions.push(`(updatedAt > ? OR (updatedAt = ? AND id > ?))`);
-          params.push(cursorParsed.updatedAt, cursorParsed.updatedAt, cursorParsed.id);
-        }
+      } else if (hasSyncSeq && query.sinceSeq !== undefined) {
+        conditions.push(`${seqColumn} ${query.sinceSeq <= 0 ? '>=' : '>'} ?`);
+        params.push(query.sinceSeq);
       } else if (query.since) {
         conditions.push('updatedAt > ?');
         params.push(query.since.toISOString());
@@ -374,17 +419,14 @@ export class SQLiteAdapter extends BaseAdapter {
         conditions.push('deleted_at IS NULL');
       }
 
+      const orderColumn = hasSyncSeq ? seqColumn : 'updatedAt';
       let sql = `SELECT * FROM ${this.identifier(query.table)}`;
       if (conditions.length > 0) sql += ` WHERE ${conditions.join(' AND ')}`;
-      sql += ` ORDER BY updatedAt ASC, id ASC`;
+      sql += ` ORDER BY ${orderColumn} ASC, id ASC`;
       if (query.limit) sql += ` LIMIT ${Number(query.limit)}`;
       if (query.offset) sql += ` OFFSET ${Number(query.offset)}`;
 
       const rows = await this.queryAll<Record<string, unknown>>(sql, params);
-
-      const info = await this.queryAll<{ name: string; type: string }>(
-        `PRAGMA table_info(${this.identifier(query.table)})`
-      );
       const jsonCols = new Set(info.filter(c => (c.type || '').toUpperCase() === 'JSON').map(c => c.name));
       const boolCols = new Set(info.filter(c => (c.type || '').toUpperCase() === 'BOOLEAN').map(c => c.name));
 
@@ -416,12 +458,14 @@ export class SQLiteAdapter extends BaseAdapter {
       let nextCursor: string | undefined = undefined;
       if (hasMore && rows.length > 0) {
         const lastRow = rows[rows.length - 1];
-        const raw = `${lastRow.updatedAt || ''}__${lastRow.id || ''}`;
+        const cursorHead = hasSyncSeq ? String(lastRow.sync_seq ?? 0) : String(lastRow.updatedAt || '');
+        const raw = `${cursorHead}__${lastRow.id || ''}`;
         nextCursor = typeof btoa === 'function' ? btoa(raw) : Buffer.from(raw).toString('base64');
       }
 
       Object.defineProperties(mapped, {
         serverTime: { value: new Date().toISOString(), writable: true, configurable: true, enumerable: false },
+        serverSeq: { value: serverSeq, writable: true, configurable: true, enumerable: false },
         cursor: { value: nextCursor, writable: true, configurable: true, enumerable: false },
         hasMore: { value: hasMore, writable: true, configurable: true, enumerable: false }
       });
@@ -485,6 +529,7 @@ export class SQLiteAdapter extends BaseAdapter {
         `PRAGMA table_info(${this.identifier(table)})`
       );
       const userCols = info.map(r => r.name).filter(c => !META_COLS.has(c));
+      const hasSyncSeqColumn = info.some(r => r.name === 'sync_seq');
 
       const statementsToExecute: Array<{ sql: string; args: unknown[]; record: T }> = [];
 
@@ -528,7 +573,8 @@ export class SQLiteAdapter extends BaseAdapter {
           'updatedAt',
           'version',
           'deleted_at',
-          'owner_id'
+          'owner_id',
+          ...(hasSyncSeqColumn ? ['sync_seq'] : [])
         ];
         const allVals = [
           ...userVals,
@@ -541,7 +587,9 @@ export class SQLiteAdapter extends BaseAdapter {
         if (data.id !== undefined && data.id !== null) {
           const cols = ['id', ...allCols];
           const vals = [data.id, ...allVals];
-          const placeholders = cols.map(() => '?').join(', ');
+          const placeholders = cols
+            .map(c => c === 'sync_seq' ? this.syncSeqExpression(table) : '?')
+            .join(', ');
           const setClauses = allCols
             .map(c => `${this.identifier(c)} = excluded.${this.identifier(c)}`)
             .join(', ');
@@ -555,7 +603,9 @@ export class SQLiteAdapter extends BaseAdapter {
             record
           });
         } else {
-          const placeholders = allCols.map(() => '?').join(', ');
+          const placeholders = allCols
+            .map(c => c === 'sync_seq' ? this.syncSeqExpression(table) : '?')
+            .join(', ');
           statementsToExecute.push({
             sql: `INSERT INTO ${this.identifier(table)} (${allCols
               .map(c => this.identifier(c))
@@ -568,8 +618,10 @@ export class SQLiteAdapter extends BaseAdapter {
 
       if (statementsToExecute.length > 0) {
         const writeOutcomes: unknown[] = [];
+        await this.ensureSyncSequenceTable();
         await this.exec('BEGIN');
         try {
+          await this.advanceSyncSeq(table);
           for (const stmt of statementsToExecute) {
             writeOutcomes.push(await this.exec(stmt.sql, stmt.args));
           }

@@ -16,6 +16,7 @@ interface FakeTable {
 
 class MockSqliteClient implements TursoClient {
   tables: Map<string, FakeTable> = new Map();
+  sequences: Map<string, number> = new Map();
   /** Every SQL call recorded as { sql, params }. */
   log: { sql: string; params: unknown[] }[] = [];
 
@@ -36,6 +37,21 @@ class MockSqliteClient implements TursoClient {
 
   private execute(sql: string, params: unknown[]): any[] {
     const trimmed = sql.trim();
+
+    if (/^CREATE TABLE IF NOT EXISTS __sync_sequences/i.test(trimmed)) {
+      return [];
+    }
+
+    if (/^INSERT INTO __sync_sequences/i.test(trimmed)) {
+      const table = String(params[0]);
+      this.sequences.set(table, (this.sequences.get(table) ?? 0) + 1);
+      return [];
+    }
+
+    if (/^SELECT value FROM __sync_sequences WHERE table_name = \?$/i.test(trimmed)) {
+      const value = this.sequences.get(String(params[0])) ?? 0;
+      return value > 0 ? [{ value }] : [];
+    }
 
     // sqlite_master existence check
     const masterMatch = /^SELECT name FROM sqlite_master WHERE type='table' AND name = \?$/i.exec(trimmed);
@@ -80,7 +96,7 @@ class MockSqliteClient implements TursoClient {
     }
 
     // SELECT * FROM "foo" WHERE ... ORDER BY [updatedAt ASC, ]id ASC [LIMIT N] [OFFSET N]
-    const selectMatch = /^SELECT \* FROM "([^"]+)"(?: WHERE ([\s\S]+?))? ORDER BY (?:updatedAt ASC,\s*)?id ASC(?: LIMIT \d+)?(?: OFFSET \d+)?$/i.exec(trimmed);
+    const selectMatch = /^SELECT \* FROM "([^"]+)"(?: WHERE ([\s\S]+?))? ORDER BY (?:(?:updatedAt|COALESCE\(sync_seq, 0\)) ASC,\s*)?id ASC(?: LIMIT \d+)?(?: OFFSET \d+)?$/i.exec(trimmed);
     if (selectMatch) {
       const t = this.tables.get(selectMatch[1]!);
       if (!t) return [];
@@ -106,14 +122,25 @@ class MockSqliteClient implements TursoClient {
     }
 
     // INSERT INTO "foo" (...) VALUES (...) [ON CONFLICT(id) DO UPDATE SET ...]
-    const insertMatch = /^INSERT INTO "([^"]+)" \(([^)]+)\) VALUES \(([^)]+)\)( ON CONFLICT\(id\) DO UPDATE SET .+)?$/i.exec(trimmed);
-    if (insertMatch) {
-      const t = this.tables.get(insertMatch[1]!);
-      if (!t) throw new Error(`no such table: ${insertMatch[1]}`);
-      const cols = insertMatch[2]!.split(',').map(s => s.trim().replace(/^"|"$/g, ''));
+    if (/^INSERT INTO "/i.test(trimmed) && !/^INSERT INTO __sync_sequences/i.test(trimmed)) {
+      const tableMatch = /^INSERT INTO "([^"]+)" \(([^)]+)\) VALUES \(/i.exec(trimmed);
+      if (!tableMatch) throw new Error(`bad insert SQL: ${trimmed}`);
+      const tableName = tableMatch[1]!;
+      const t = this.tables.get(tableName);
+      if (!t) throw new Error(`no such table: ${tableName}`);
+      const cols = tableMatch[2]!.split(',').map(part => part.trim().replace(/^"|"$/g, ''));
+      const valuesStart = tableMatch[0].length;
+      const valuesEnd = trimmed.indexOf(')', valuesStart);
+      const valuesSql = trimmed.slice(valuesStart, valuesEnd);
+      const valueParts = valuesSql.split(',').map(v => v.trim());
       const row: Record<string, unknown> = {};
-      cols.forEach((c, i) => (row[c] = params[i]));
-      const upsert = !!insertMatch[4];
+      let paramIndex = 0;
+      cols.forEach((c, i) => {
+        const expr = valueParts[i] || '';
+        if (expr === '?') row[c] = params[paramIndex++];
+        else if (/^\(SELECT value FROM __sync_sequences/i.test(expr)) row[c] = this.sequences.get(tableName) ?? 1;
+      });
+      const upsert = / ON CONFLICT\(id\) DO UPDATE SET /i.test(trimmed);
       if (upsert && row.id !== undefined) {
         const idx = t.rows.findIndex(r => r.id === row.id);
         if (idx >= 0) {

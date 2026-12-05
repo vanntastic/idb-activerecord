@@ -302,6 +302,14 @@ export function createSyncHandler(options: SyncHandlerOptions): SyncHandlerResul
           if (since && Number.isNaN(since.getTime())) {
             return jsonResponse({ error: 'Invalid since parameter' }, 400, corsHeaders);
           }
+          const sinceSeqParam = url.searchParams.get('since_seq');
+          let sinceSeq: number | undefined;
+          if (sinceSeqParam !== null) {
+            sinceSeq = Number(sinceSeqParam);
+            if (!Number.isInteger(sinceSeq) || sinceSeq < 0) {
+              return jsonResponse({ error: 'Invalid since_seq parameter' }, 400, corsHeaders);
+            }
+          }
           const cursor = url.searchParams.get('cursor') || undefined;
           const limitParam = url.searchParams.get('limit');
           let limit = 1000;
@@ -327,6 +335,7 @@ export function createSyncHandler(options: SyncHandlerOptions): SyncHandlerResul
           const rows = await adapter.pull({
             table,
             since,
+            sinceSeq,
             cursor,
             limit,
             offset,
@@ -335,11 +344,13 @@ export function createSyncHandler(options: SyncHandlerOptions): SyncHandlerResul
           });
 
           const serverTime = (rows as any).serverTime || new Date().toISOString();
+          const serverSeq = typeof (rows as any).serverSeq === 'number' ? (rows as any).serverSeq : 0;
           const nextCursor = (rows as any).cursor || undefined;
           const hasMore = (rows as any).hasMore ?? (rows.length >= limit);
 
           const extraHeaders: Record<string, string> = {
             'X-Server-Time': serverTime,
+            'X-Sync-Seq': String(serverSeq),
             'X-Has-More': String(hasMore)
           };
           if (nextCursor) {
@@ -351,6 +362,7 @@ export function createSyncHandler(options: SyncHandlerOptions): SyncHandlerResul
               records: rows,
               cursor: nextCursor,
               serverTime,
+              serverSeq,
               hasMore
             },
             200,

@@ -25,6 +25,7 @@ export interface AdapterConfig {
 export interface SyncQuery {
   table: string;
   since?: Date;
+  sinceSeq?: number;
   cursor?: string;
   where?: Record<string, unknown>;
   limit?: number;
