@@ -1,5 +1,29 @@
 # Changelog
 
+## [2.2.0](https://github.com/vanntastic/idb-activerecord/compare/v2.1.0...v2.2.0) (2026-12-05)
+
+
+### Features
+
+* agent-ready persistence, Turso cloud sync, DX & CLI/ERD tooling ([97498d9](https://github.com/vanntastic/idb-activerecord/commit/97498d9c4e26aa5418fe561fc941453bd464c3d0))
+* Phase 1 (P0) agent-ready persistence & Turso cloud sync blockers ([c95929f](https://github.com/vanntastic/idb-activerecord/commit/c95929feb4443b532189cfa6c58f4871ab711083))
+* Phase 2 (P1) agentic DX, zero-config defaults, live queries, Turso hardening & docs ([a118a14](https://github.com/vanntastic/idb-activerecord/commit/a118a146ef74680dadeee11e9ea48d2d42eda377))
+* Phase 3 (P2) CLI SQLite DDL exporter, bidirectional ERD tooling & docs ([312284a](https://github.com/vanntastic/idb-activerecord/commit/312284aae3c2a173c88d64ad40a28c2de0c23699))
+
+
+### Bug Fixes
+
+* address copilot review correctness findings ([2f0b922](https://github.com/vanntastic/idb-activerecord/commit/2f0b92241eb85a1e8cb63f1e752954c07a30ef36))
+* build CJS artifacts in test setup so tests pass on clean checkouts ([094c9ed](https://github.com/vanntastic/idb-activerecord/commit/094c9ed808baff047d78886f9338a2fa45390601))
+* **ci:** use GITHUB_TOKEN for release-please and sync manifest to 2.1.0 ([ada77c3](https://github.com/vanntastic/idb-activerecord/commit/ada77c3921abbc1b01b48b6534ef3476b221d419))
+* enforce tenant-safe sync writes and preserve failed pushes ([85c0729](https://github.com/vanntastic/idb-activerecord/commit/85c0729a68ca82c8b6bb156165df6f145841da73))
+* **examples:** correct example:turso script name in error message ([11a4283](https://github.com/vanntastic/idb-activerecord/commit/11a4283bcbd4753e0800735ce070cbc4fadc3c38))
+* **examples:** ensure clean local execution, multi-user sync preservation, and E2E coverage ([46e64b8](https://github.com/vanntastic/idb-activerecord/commit/46e64b8dc8b02e30b1cdad8241aa9fe91c27f56e))
+* preserve sync change tracking and model binding across database reconnects ([dbab9f5](https://github.com/vanntastic/idb-activerecord/commit/dbab9f51ef1a3c0df5087dc04c15f5cd3f3bbb07))
+* replace regex in basePath and error sanitization to prevent polynomial ReDoS ([9f8eca7](https://github.com/vanntastic/idb-activerecord/commit/9f8eca713059f72d45029259bb7916e239eec831))
+* resolve CodeQL regex ReDoS in test mock and stack trace exposure in SyncServer ([dd5c549](https://github.com/vanntastic/idb-activerecord/commit/dd5c54980520ed063629080308219aa428e05e27))
+* use monotonic server commit sequences for sync pulls ([6f2f6f1](https://github.com/vanntastic/idb-activerecord/commit/6f2f6f13bcc83568d06cfac317358632b5adc846))
+
 ## [2.1.0](https://github.com/vanntastic/idb-activerecord/compare/v2.0.0...v2.1.0) (2026-08-22)
 
 
