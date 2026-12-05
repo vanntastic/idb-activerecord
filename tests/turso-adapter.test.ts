@@ -70,13 +70,13 @@ class MockSqliteClient implements TursoClient {
       return [];
     }
 
-    // SELECT version FROM "foo" WHERE id = ?
-    const selectVersion = /^SELECT version FROM "([^"]+)" WHERE id = \?$/i.exec(trimmed);
+    // SELECT version, owner_id FROM "foo" WHERE id = ?
+    const selectVersion = /^SELECT version, owner_id FROM "([^"]+)" WHERE id = \?$/i.exec(trimmed);
     if (selectVersion) {
       const t = this.tables.get(selectVersion[1]!);
       if (!t) return [];
       const row = t.rows.find(r => r.id === params[0]);
-      return row ? [{ version: row.version }] : [];
+      return row ? [{ version: row.version, owner_id: row.owner_id }] : [];
     }
 
     // SELECT * FROM "foo" WHERE ... ORDER BY [updatedAt ASC, ]id ASC [LIMIT N] [OFFSET N]
@@ -456,5 +456,68 @@ describe('TursoAdapter', () => {
       expect(byName('title').nullable).toBe(false);
       expect(byName('priority').type).toBe('integer');
     });
+  });
+});
+
+
+describe('tenant isolation and optimistic concurrency regressions', () => {
+  async function setupTasks(adapter: TursoAdapter): Promise<void> {
+    await adapter.ensureTable('tasks', [
+      { name: 'id', type: 'string', primaryKey: true, nullable: false },
+      { name: 'updatedAt', type: 'datetime', nullable: false },
+      { name: 'version', type: 'integer', nullable: false, default: 1 },
+      { name: 'deleted_at', type: 'datetime', nullable: true },
+      { name: 'owner_id', type: 'string', nullable: true, default: 'demo' },
+      { name: 'title', type: 'string', nullable: false }
+    ]);
+  }
+
+  it('rejects a high-version write when the existing row belongs to another tenant', async () => {
+    const client = new MockSqliteClient();
+    const adapter = new TursoAdapter();
+    await adapter.connect({ client });
+    await setupTasks(adapter);
+    client.tables.get('tasks')!.rows.push({
+      id: 'victim-1',
+      title: 'victim data',
+      updatedAt: '2024-01-01T00:00:00Z',
+      version: 1,
+      deleted_at: null,
+      owner_id: 'alice'
+    });
+
+    const result = await adapter.push([
+      { id: 'victim-1', title: 'attacker overwrite', _version: 999, owner_id: 'bob' } as any
+    ], { table: 'tasks' });
+
+    expect(result.pushed).toBe(0);
+    expect(result.conflicts).toBe(1);
+    expect(result.errors[0]!.error).toContain('tenant_conflict');
+    expect(client.tables.get('tasks')!.rows[0]!.title).toBe('victim data');
+    expect(client.tables.get('tasks')!.rows[0]!.owner_id).toBe('alice');
+  });
+
+  it('rejects replayed writes whose version is not ahead of the server version', async () => {
+    const client = new MockSqliteClient();
+    const adapter = new TursoAdapter();
+    await adapter.connect({ client });
+    await setupTasks(adapter);
+    client.tables.get('tasks')!.rows.push({
+      id: 'task-1',
+      title: 'server data',
+      updatedAt: '2024-01-01T00:00:00Z',
+      version: 2,
+      deleted_at: null,
+      owner_id: 'alice'
+    });
+
+    const result = await adapter.push([
+      { id: 'task-1', title: 'replay', _version: 2, owner_id: 'alice' } as any
+    ], { table: 'tasks' });
+
+    expect(result.pushed).toBe(0);
+    expect(result.conflicts).toBe(1);
+    expect(result.errors[0]!.error).toContain('version_conflict');
+    expect(client.tables.get('tasks')!.rows[0]!.title).toBe('server data');
   });
 });

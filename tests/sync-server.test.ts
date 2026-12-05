@@ -19,7 +19,10 @@ class MockAdapter extends BaseAdapter {
 
   async pull<T>(query: any): Promise<T[]> {
     this.lastPullWhere = query.where;
-    return this.records.filter(r => !query.where?.owner_id || r.owner_id === query.where.owner_id) as T[];
+    return this.records.filter(r =>
+      (!query.where?.owner_id || r.owner_id === query.where.owner_id) &&
+      (query.where?.id === undefined || String(r.id) === String(query.where.id))
+    ) as T[];
   }
 
   async push<T>(records: T[], options?: any): Promise<SyncResult> {
@@ -116,13 +119,14 @@ describe('SyncServer with getSessionUser auth support', () => {
     }
   });
 
-  it('preserves backward compatibility when getSessionUser is omitted', async () => {
+  it('allows owner_id compatibility only in explicit unauthenticated dev mode', async () => {
     const adapter = new MockAdapter();
     await adapter.connect();
 
     const server = new SyncServer({
       port: 3913,
-      adapter
+      adapter,
+      allowUnauthenticatedDevMode: true
     });
 
     await server.init();

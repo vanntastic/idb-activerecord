@@ -254,20 +254,39 @@ export function createSyncHandler(options: SyncHandlerOptions): SyncHandlerResul
 
       // DELETE /:table/:id
       if (req.method === 'DELETE' && pathParts.length === 2) {
-        const [table, id] = pathParts;
+        const [table, rawId] = pathParts;
         if (!isValidIdentifier(table)) {
           return jsonResponse({ error: 'Invalid table name' }, 400, corsHeaders);
+        }
+        const id = decodeURIComponent(rawId);
+
+        const existingRows = await adapter.pull({
+          table,
+          where: { owner_id: userId, id },
+          includeDeleted: true,
+          limit: 1
+        });
+        const existing = (existingRows as any[]).find(row => String(row.id) === String(id));
+        if (!existing) {
+          return jsonResponse({ error: 'Not Found' }, 404, corsHeaders);
         }
 
         const now = new Date().toISOString();
         const tombstone = {
+          ...existing,
           id,
           _deletedAt: now,
+          _version: ((existing._version as number) || 0) + 1,
           updatedAt: now,
           owner_id: userId
         };
         const result = await adapter.push([tombstone as any], { table });
-        return jsonResponse({ deleted: result.pushed > 0, id, table }, 200, corsHeaders);
+        const writeError = result.errors[0]?.error;
+        return jsonResponse(
+          { deleted: result.pushed > 0, id, table, ...(writeError ? { error: writeError } : {}) },
+          writeError ? 409 : 200,
+          corsHeaders
+        );
       }
 
       // GET /:table or POST /:table
@@ -280,11 +299,26 @@ export function createSyncHandler(options: SyncHandlerOptions): SyncHandlerResul
         if (req.method === 'GET') {
           const sinceParam = url.searchParams.get('since');
           const since = sinceParam ? new Date(sinceParam) : undefined;
+          if (since && Number.isNaN(since.getTime())) {
+            return jsonResponse({ error: 'Invalid since parameter' }, 400, corsHeaders);
+          }
           const cursor = url.searchParams.get('cursor') || undefined;
           const limitParam = url.searchParams.get('limit');
-          const limit = limitParam ? Number(limitParam) : 1000;
+          let limit = 1000;
+          if (limitParam !== null) {
+            limit = Number(limitParam);
+            if (!Number.isInteger(limit) || limit < 1 || limit > 1000) {
+              return jsonResponse({ error: 'Invalid limit parameter' }, 400, corsHeaders);
+            }
+          }
           const offsetParam = url.searchParams.get('offset');
-          const offset = offsetParam ? Number(offsetParam) : undefined;
+          let offset: number | undefined;
+          if (offsetParam !== null) {
+            offset = Number(offsetParam);
+            if (!Number.isInteger(offset) || offset < 0) {
+              return jsonResponse({ error: 'Invalid offset parameter' }, 400, corsHeaders);
+            }
+          }
           const includeDeleted =
             url.searchParams.get('includeDeleted') === 'true' ||
             url.searchParams.get('include_deleted') === 'true';
@@ -384,9 +418,13 @@ export function createSyncHandler(options: SyncHandlerOptions): SyncHandlerResul
             {
               pushed: pushResult.pushed,
               conflicts: pushResult.conflicts,
-              errors: pushResult.errors.map((e, i) => ({
-                id: cleanedRecords[i]?.id,
+              errors: pushResult.errors.map((e) => ({
+                id: (e.record as any)?.id,
                 error: e.error
+              })),
+              rejected: pushResult.errors.map((e) => ({
+                id: (e.record as any)?.id,
+                reason: e.error
               }))
             },
             200,

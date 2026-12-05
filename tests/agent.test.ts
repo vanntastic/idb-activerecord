@@ -129,7 +129,8 @@ describe('Bundled Agent Helpers (idb-activerecord/agent)', () => {
     it('generates a Next.js App Router sync route', () => {
       const code = generateCodeFor('sync-route', { framework: 'next', basePath: '/api/sync' });
       expect(code).toContain('import { createSyncHandler } from \'idb-activerecord/server\'');
-      expect(code).toContain('export { handler as GET, handler as POST, handler as DELETE }');
+      expect(code).toContain('export const GET = sync.GET;');
+      expect(code).toContain('adapter,');
     });
 
     it('generates a Hono sync route', () => {

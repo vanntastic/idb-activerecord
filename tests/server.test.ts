@@ -25,6 +25,9 @@ class MockMemoryAdapter extends BaseAdapter {
     if (query.where?.owner_id) {
       rows = rows.filter(r => r.owner_id === query.where.owner_id);
     }
+    if (query.where?.id !== undefined) {
+      rows = rows.filter(r => String(r.id) === String(query.where.id));
+    }
     if (query.limit) {
       rows = rows.slice(0, query.limit);
     }
@@ -227,6 +230,9 @@ describe('Web-Standard createSyncHandler', () => {
     it('anti-spoofing on delete: sets owner_id from authenticated session on soft delete tombstone', async () => {
       const adapter = new MockMemoryAdapter();
       await adapter.connect();
+      adapter.tables.set('tasks', [
+        { id: 'task-99', owner_id: 'dave', title: 'Existing', _version: 4 }
+      ]);
 
       const { handler } = createSyncHandler({
         adapter,
@@ -243,6 +249,7 @@ describe('Web-Standard createSyncHandler', () => {
 
       expect(adapter.lastPushedRecords[0].id).toBe('task-99');
       expect(adapter.lastPushedRecords[0].owner_id).toBe('dave');
+      expect(adapter.lastPushedRecords[0]._version).toBe(5);
       expect(typeof adapter.lastPushedRecords[0]._deletedAt).toBe('string');
     });
   });
@@ -371,5 +378,35 @@ describe('Web-Standard createSyncHandler', () => {
       expect(data.name).toBe('items');
       expect(data.columns.length).toBe(1);
     });
+  });
+});
+
+
+describe('createSyncHandler security regressions', () => {
+  it('rejects unauthenticated schema reads and writes outside explicit dev mode', async () => {
+    const adapter = new MockMemoryAdapter();
+    await adapter.connect();
+    const { handler } = createSyncHandler({ adapter });
+
+    const getRes = await handler(new Request('http://localhost/schema/tasks'));
+    expect(getRes.status).toBe(401);
+
+    const postRes = await handler(new Request('http://localhost/schema', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'tasks', columns: [] })
+    }));
+    expect(postRes.status).toBe(401);
+  });
+
+  it('rejects invalid limit, offset, and since query parameters', async () => {
+    const adapter = new MockMemoryAdapter();
+    await adapter.connect();
+    const { handler } = createSyncHandler({ adapter, allowUnauthenticatedDevMode: true });
+
+    for (const path of ['/tasks?limit=nope', '/tasks?limit=0', '/tasks?offset=-1', '/tasks?since=not-a-date']) {
+      const res = await handler(new Request(`http://localhost${path}`));
+      expect(res.status).toBe(400);
+    }
   });
 });

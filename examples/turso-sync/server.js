@@ -41,7 +41,9 @@ console.log(`📦 Connected to Turso: ${TURSO_URL}`);
 
 const server = new SyncServer({
   port: 3002,
-  adapter
+  adapter,
+  // Local demo only. Production deployments must configure getSessionUser/auth.
+  allowUnauthenticatedDevMode: true
 });
 
 await server.init();

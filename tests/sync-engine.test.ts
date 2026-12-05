@@ -864,3 +864,55 @@ describe('SyncEngine', () => {
     });
   });
 });
+
+
+describe('push outbox acknowledgement regressions', () => {
+  it('keeps failed records pending while acknowledging accepted records', async () => {
+    const mockDb = createMockDB();
+    const engine = new SyncEngine();
+    engine.setDatabase(mockDb);
+
+    const adapter = new TestAdapter();
+    await adapter.connect({ url: 'http://test' });
+    adapter.push = async (records: any[]) => ({
+      pushed: 1,
+      pulled: 0,
+      conflicts: 1,
+      errors: [{ record: records.find(r => r.id === 'task-fail'), error: 'version_conflict' }],
+      timestamp: new Date()
+    });
+
+    const tx = mockDb.transaction(['__sync_changes'], 'readwrite');
+    const store = tx.objectStore('__sync_changes');
+    store.add({
+      table: 'tasks',
+      recordId: 'task-ok',
+      action: 'update',
+      data: { id: 'task-ok', title: 'Accepted', _version: 2 },
+      timestamp: new Date().toISOString(),
+      synced: false
+    });
+    store.add({
+      table: 'tasks',
+      recordId: 'task-fail',
+      action: 'update',
+      data: { id: 'task-fail', title: 'Rejected', _version: 2 },
+      timestamp: new Date().toISOString(),
+      synced: false
+    });
+    await new Promise(r => setTimeout(r, 10));
+
+    const result = await engine.pushChanges('tasks', adapter);
+    expect(result.pushed).toBe(1);
+    expect(result.conflicts).toBe(1);
+    expect(await engine.getPendingCount('tasks')).toBe(1);
+
+    const tx2 = mockDb.transaction(['__sync_changes'], 'readonly');
+    const pending = await new Promise<any[]>((resolve) => {
+      const req = tx2.objectStore('__sync_changes').index('table').getAll('tasks');
+      req.onsuccess = () => resolve((req.result as any[]).filter(c => !c.synced));
+    });
+    expect(pending).toHaveLength(1);
+    expect(pending[0].recordId).toBe('task-fail');
+  });
+});

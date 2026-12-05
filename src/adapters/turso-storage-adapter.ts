@@ -186,7 +186,7 @@ export class TursoStorageAdapter implements StorageAdapter {
     this.requireConnected();
     const safeTable = this.identifier(tableName);
     const rows = await this.queryAll<Record<string, unknown>>(
-      `SELECT * FROM ${safeTable} WHERE id = ? LIMIT 1`,
+      `SELECT * FROM ${safeTable} WHERE id = ? AND (_deletedAt IS NULL OR _deletedAt = '') LIMIT 1`,
       [id]
     );
     if (rows.length === 0) return null;

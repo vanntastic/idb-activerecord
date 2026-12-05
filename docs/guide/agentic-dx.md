@@ -102,31 +102,39 @@ Scale your local offline-first app to a multi-user, multi-tenant cloud applicati
 
 ### Server Route (`createSyncHandler`)
 
-The web-standard `createSyncHandler` runs seamlessly in Astro, Next.js App Router, Hono, Express, Fastify, and Cloudflare Workers:
+The web-standard `createSyncHandler` runs seamlessly in Astro, Next.js App Router, Hono, Express, Fastify, and Cloudflare Workers. Pass a connected `TursoAdapter` as `adapter`; the raw libSQL `client` is not a valid adapter. Always derive `owner_id` from a verified server-side session—never treat a bearer token itself as a user id and never trust `x-user-id` from the client.
 
 ::: code-group
 ```ts [Next.js App Router]
 // src/app/api/sync/[...table]/route.ts
 import { createClient } from '@libsql/client';
 import { createSyncHandler } from 'idb-activerecord/server';
+import { TursoAdapter } from 'idb-activerecord/turso-adapter';
+import { verifySessionToken } from '@/lib/auth'; // Clerk/Auth.js/etc.
 
 const client = createClient({
   url: process.env.TURSO_DATABASE_URL!,
   authToken: process.env.TURSO_AUTH_TOKEN!
 });
+const adapter = new TursoAdapter();
+await adapter.connect({ client });
 
-const handler = createSyncHandler({
-  client,
+const sync = createSyncHandler({
+  adapter,
   basePath: '/api/sync',
   autoProvision: true,
   getSessionUser: async (req) => {
-    // Session-verified multi-tenancy: extract authenticated user ID
-    const authHeader = req.headers.get('Authorization');
-    return authHeader ? authHeader.replace('Bearer ', '') : null; // 401 if null
+    const auth = req.headers.get('authorization');
+    if (!auth?.startsWith('Bearer ')) return null;
+    const session = await verifySessionToken(auth.slice('Bearer '.length));
+    return session?.userId ?? null;
   }
 });
 
-export { handler as GET, handler as POST, handler as DELETE };
+export const GET = sync.GET;
+export const POST = sync.POST;
+export const DELETE = sync.DELETE;
+export const OPTIONS = sync.OPTIONS;
 ```
 
 ```ts [Astro]
@@ -134,18 +142,29 @@ export { handler as GET, handler as POST, handler as DELETE };
 import type { APIRoute } from 'astro';
 import { createClient } from '@libsql/client';
 import { createSyncHandler } from 'idb-activerecord/server';
+import { TursoAdapter } from 'idb-activerecord/turso-adapter';
+import { verifySessionToken } from '../../lib/auth'; // Clerk/Auth.js/etc.
 
 const client = createClient({
   url: import.meta.env.TURSO_DATABASE_URL,
   authToken: import.meta.env.TURSO_AUTH_TOKEN
 });
+const adapter = new TursoAdapter();
+await adapter.connect({ client });
 
-export const ALL: APIRoute = createSyncHandler({
-  client,
+const sync = createSyncHandler({
+  adapter,
   basePath: '/api/sync',
   autoProvision: true,
-  getSessionUser: async (req) => req.headers.get('x-user-id')
+  getSessionUser: async (req) => {
+    const auth = req.headers.get('authorization');
+    if (!auth?.startsWith('Bearer ')) return null;
+    const session = await verifySessionToken(auth.slice('Bearer '.length));
+    return session?.userId ?? null;
+  }
 });
+
+export const ALL: APIRoute = ({ request }) => sync.handler(request);
 ```
 
 ```ts [Hono]
@@ -153,21 +172,30 @@ export const ALL: APIRoute = createSyncHandler({
 import { Hono } from 'hono';
 import { createClient } from '@libsql/client';
 import { createSyncHandler } from 'idb-activerecord/server';
+import { TursoAdapter } from 'idb-activerecord/turso-adapter';
+import { verifySessionToken } from './auth'; // Clerk/Auth.js/etc.
 
 const app = new Hono();
 const client = createClient({
   url: process.env.TURSO_DATABASE_URL!,
   authToken: process.env.TURSO_AUTH_TOKEN!
 });
+const adapter = new TursoAdapter();
+await adapter.connect({ client });
 
 const sync = createSyncHandler({
-  client,
+  adapter,
   basePath: '/api/sync',
   autoProvision: true,
-  getSessionUser: async (req) => req.headers.get('x-user-id')
+  getSessionUser: async (req) => {
+    const auth = req.headers.get('authorization');
+    if (!auth?.startsWith('Bearer ')) return null;
+    const session = await verifySessionToken(auth.slice('Bearer '.length));
+    return session?.userId ?? null;
+  }
 });
 
-app.all('/api/sync/*', (c) => sync(c.req.raw));
+app.all('/api/sync/*', (c) => sync.handler(c.req.raw));
 export default app;
 ```
 :::

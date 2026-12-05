@@ -130,10 +130,10 @@ export class SQLiteAdapter extends BaseAdapter {
     }
   }
 
-  private async exec(sql: string, params: unknown[] = []): Promise<void> {
+  private async exec(sql: string, params: unknown[] = []): Promise<unknown> {
     if (!this.client) throw new Error('Client not connected');
     const stmt = this.client.prepare(sql);
-    stmt.run(...params);
+    return stmt.run(...params);
   }
 
   private async queryAll<R>(sql: string, params: unknown[] = []): Promise<R[]> {
@@ -437,14 +437,19 @@ export class SQLiteAdapter extends BaseAdapter {
       if (!table) throw new Error('Cannot push records without tableName');
 
       if (this.useHttp) {
-        const response = await this.httpPost<{ pushed: number; rejected: { id: unknown; reason: string }[] }>(
+        const response = await this.httpPost<{
+          pushed: number;
+          rejected?: { id: unknown; reason: string }[];
+          errors?: { id: unknown; error: string }[];
+        }>(
           this.buildUrl(table),
           records
         );
         result.pushed = response.pushed;
-        result.errors = response.rejected.map(r => ({
-          record: records.find(rec => (rec as unknown as Record<string, unknown>).id === r.id),
-          error: r.reason
+        const remoteErrors = response.rejected?.map(r => ({ id: r.id, error: r.reason })) ?? response.errors ?? [];
+        result.errors = remoteErrors.map(r => ({
+          record: records.find(rec => String((rec as unknown as Record<string, unknown>).id) === String(r.id)),
+          error: r.error
         }));
         this.updateState({
           lastPushAt: new Date(),
@@ -464,7 +469,7 @@ export class SQLiteAdapter extends BaseAdapter {
       );
       const userCols = info.map(r => r.name).filter(c => !META_COLS.has(c));
 
-      const statementsToExecute: Array<{ sql: string; args: unknown[] }> = [];
+      const statementsToExecute: Array<{ sql: string; args: unknown[]; record: T }> = [];
 
       for (const record of records) {
         const data = record as unknown as Record<string, unknown>;
@@ -475,20 +480,28 @@ export class SQLiteAdapter extends BaseAdapter {
 
         // Optimistic concurrency: reject if server version is newer.
         if (data.id !== undefined && data.id !== null) {
-          const existing = await this.queryAll<{ version: number }>(
-            `SELECT version FROM ${this.identifier(table)} WHERE id = ?`,
+          const existing = await this.queryAll<{ version: number; owner_id?: string | null }>(
+            `SELECT version, owner_id FROM ${this.identifier(table)} WHERE id = ?`,
             [data.id]
           );
-          if (
-            existing.length > 0 &&
-            (existing[0]!.version as number) > incomingVersion
-          ) {
-            result.conflicts += 1;
-            result.errors.push({
-              record,
-              error: `version_conflict: server=${existing[0]!.version} client=${incomingVersion}`
-            });
-            continue;
+          if (existing.length > 0) {
+            const existingOwner = existing[0]!.owner_id ?? defaultOwnerId;
+            if (existingOwner !== ownerId) {
+              result.conflicts += 1;
+              result.errors.push({
+                record,
+                error: 'tenant_conflict: record belongs to a different owner'
+              });
+              continue;
+            }
+            if ((existing[0]!.version as number) >= incomingVersion) {
+              result.conflicts += 1;
+              result.errors.push({
+                record,
+                error: `version_conflict: server=${existing[0]!.version} client=${incomingVersion}`
+              });
+              continue;
+            }
           }
         }
 
@@ -519,8 +532,10 @@ export class SQLiteAdapter extends BaseAdapter {
             sql: `INSERT INTO ${this.identifier(table)} (${cols
               .map(c => this.identifier(c))
               .join(', ')}) VALUES (${placeholders}) ` +
-              `ON CONFLICT(id) DO UPDATE SET ${setClauses}`,
-            args: vals
+              `ON CONFLICT(id) DO UPDATE SET ${setClauses} ` +
+              `WHERE COALESCE(owner_id, ?) = excluded.owner_id AND version < excluded.version`,
+            args: [...vals, defaultOwnerId],
+            record
           });
         } else {
           const placeholders = allCols.map(() => '?').join(', ');
@@ -528,19 +543,20 @@ export class SQLiteAdapter extends BaseAdapter {
             sql: `INSERT INTO ${this.identifier(table)} (${allCols
               .map(c => this.identifier(c))
               .join(', ')}) VALUES (${placeholders})`,
-            args: allVals
+            args: allVals,
+            record
           });
         }
       }
 
       if (statementsToExecute.length > 0) {
+        const writeOutcomes: unknown[] = [];
         await this.exec('BEGIN');
         try {
           for (const stmt of statementsToExecute) {
-            await this.exec(stmt.sql, stmt.args);
+            writeOutcomes.push(await this.exec(stmt.sql, stmt.args));
           }
           await this.exec('COMMIT');
-          result.pushed = statementsToExecute.length;
         } catch (err) {
           try {
             await this.exec('ROLLBACK');
@@ -548,6 +564,29 @@ export class SQLiteAdapter extends BaseAdapter {
             // ignore
           }
           throw err;
+        }
+
+        if (writeOutcomes.length === statementsToExecute.length) {
+          for (let i = 0; i < statementsToExecute.length; i++) {
+            const outcome = writeOutcomes[i] as { changes?: unknown; rowsAffected?: unknown } | undefined;
+            const rawAffected = typeof outcome?.changes === 'number' || typeof outcome?.changes === 'bigint'
+              ? outcome.changes
+              : outcome?.rowsAffected;
+            const affected = typeof rawAffected === 'number' || typeof rawAffected === 'bigint'
+              ? Number(rawAffected)
+              : undefined;
+            if (affected === undefined || affected > 0) {
+              result.pushed += 1;
+            } else {
+              result.conflicts += 1;
+              result.errors.push({
+                record: statementsToExecute[i]!.record,
+                error: 'write_conflict: server owner or version changed concurrently'
+              });
+            }
+          }
+        } else {
+          result.pushed = statementsToExecute.length;
         }
       }
 

@@ -92,24 +92,35 @@ export function TaskList() {
 // src/app/api/sync/[...table]/route.ts
 import { createClient } from '@libsql/client';
 import { createSyncHandler } from 'idb-activerecord/server';
+import { TursoAdapter } from 'idb-activerecord/turso-adapter';
+import { verifySessionToken } from '@/lib/auth'; // Clerk/Auth.js/etc.
 
 const client = createClient({
   url: process.env.TURSO_DATABASE_URL!,
   authToken: process.env.TURSO_AUTH_TOKEN!
 });
+const adapter = new TursoAdapter();
+await adapter.connect({ client });
 
-const handler = createSyncHandler({
-  client,
+const sync = createSyncHandler({
+  adapter,
   basePath: '/api/sync',
   autoProvision: true,
   getSessionUser: async (req) => {
-    const auth = req.headers.get('Authorization');
-    return auth?.replace('Bearer ', '') || null; // 401 if null
+    const auth = req.headers.get('authorization');
+    if (!auth?.startsWith('Bearer ')) return null;
+    const session = await verifySessionToken(auth.slice('Bearer '.length));
+    return session?.userId ?? null;
   }
 });
 
-export { handler as GET, handler as POST, handler as DELETE };
+export const GET = sync.GET;
+export const POST = sync.POST;
+export const DELETE = sync.DELETE;
+export const OPTIONS = sync.OPTIONS;
 ```
+
+Do not use the bearer token itself as the user id, and never trust client-supplied `x-user-id` headers. Verify the session server-side and return its verified user id.
 
 ### Client Database with 1-Line Auto-Sync
 

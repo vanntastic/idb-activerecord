@@ -470,7 +470,11 @@ export class TursoAdapter extends BaseAdapter {
         const pushResult = await res.json();
         result.pushed = pushResult.pushed ?? records.length;
         result.conflicts = pushResult.conflicts ?? 0;
-        result.errors = pushResult.errors ?? [];
+        const remoteErrors = pushResult.errors ?? pushResult.rejected ?? [];
+        result.errors = remoteErrors.map((error: { id?: unknown; error?: string; reason?: string }) => ({
+          record: records.find(rec => String((rec as unknown as { id?: unknown }).id) === String(error.id)),
+          error: error.error ?? error.reason ?? 'push_rejected'
+        }));
 
         this.updateState({
           lastPushAt: new Date(),
@@ -490,7 +494,7 @@ export class TursoAdapter extends BaseAdapter {
       );
       const userCols = info.map(r => r.name).filter(c => !META_COLS.has(c));
 
-      const statementsToExecute: Array<{ sql: string; args: unknown[] }> = [];
+      const statementsToExecute: Array<{ sql: string; args: unknown[]; record: T }> = [];
 
       for (const record of records) {
         const data = record as unknown as Record<string, unknown>;
@@ -501,20 +505,28 @@ export class TursoAdapter extends BaseAdapter {
 
         // Optimistic concurrency: reject if server version is newer.
         if (data.id !== undefined && data.id !== null) {
-          const existing = await this.queryAll<{ version: number }>(
-            `SELECT version FROM ${this.identifier(table)} WHERE id = ?`,
+          const existing = await this.queryAll<{ version: number; owner_id?: string | null }>(
+            `SELECT version, owner_id FROM ${this.identifier(table)} WHERE id = ?`,
             [data.id]
           );
-          if (
-            existing.length > 0 &&
-            (existing[0]!.version as number) > incomingVersion
-          ) {
-            result.conflicts += 1;
-            result.errors.push({
-              record,
-              error: `version_conflict: server=${existing[0]!.version} client=${incomingVersion}`
-            });
-            continue;
+          if (existing.length > 0) {
+            const existingOwner = existing[0]!.owner_id ?? defaultOwnerId;
+            if (existingOwner !== ownerId) {
+              result.conflicts += 1;
+              result.errors.push({
+                record,
+                error: 'tenant_conflict: record belongs to a different owner'
+              });
+              continue;
+            }
+            if ((existing[0]!.version as number) >= incomingVersion) {
+              result.conflicts += 1;
+              result.errors.push({
+                record,
+                error: `version_conflict: server=${existing[0]!.version} client=${incomingVersion}`
+              });
+              continue;
+            }
           }
         }
 
@@ -545,8 +557,10 @@ export class TursoAdapter extends BaseAdapter {
             sql: `INSERT INTO ${this.identifier(table)} (${cols
               .map(c => this.identifier(c))
               .join(', ')}) VALUES (${placeholders}) ` +
-              `ON CONFLICT(id) DO UPDATE SET ${setClauses}`,
-            args: vals
+              `ON CONFLICT(id) DO UPDATE SET ${setClauses} ` +
+              `WHERE COALESCE(owner_id, ?) = excluded.owner_id AND version < excluded.version`,
+            args: [...vals, defaultOwnerId],
+            record
           });
         } else {
           const placeholders = allCols.map(() => '?').join(', ');
@@ -554,23 +568,27 @@ export class TursoAdapter extends BaseAdapter {
             sql: `INSERT INTO ${this.identifier(table)} (${allCols
               .map(c => this.identifier(c))
               .join(', ')}) VALUES (${placeholders})`,
-            args: allVals
+            args: allVals,
+            record
           });
         }
       }
 
       if (statementsToExecute.length > 0) {
+        const writeOutcomes: unknown[] = [];
         if (this.rawClient?.batch) {
-          await this.rawClient.batch(statementsToExecute, 'write');
-          result.pushed = statementsToExecute.length;
+          const batchResults = await this.rawClient.batch(
+            statementsToExecute.map(({ sql, args }) => ({ sql, args })),
+            'write'
+          );
+          if (Array.isArray(batchResults)) writeOutcomes.push(...batchResults);
         } else {
           await this.exec('BEGIN');
           try {
             for (const stmt of statementsToExecute) {
-              await this.exec(stmt.sql, stmt.args);
+              writeOutcomes.push(await this.exec(stmt.sql, stmt.args));
             }
             await this.exec('COMMIT');
-            result.pushed = statementsToExecute.length;
           } catch (err) {
             try {
               await this.exec('ROLLBACK');
@@ -579,6 +597,29 @@ export class TursoAdapter extends BaseAdapter {
             }
             throw err;
           }
+        }
+
+        if (writeOutcomes.length === statementsToExecute.length) {
+          for (let i = 0; i < statementsToExecute.length; i++) {
+            const outcome = writeOutcomes[i] as { changes?: unknown; rowsAffected?: unknown } | undefined;
+            const rawAffected = typeof outcome?.changes === 'number' || typeof outcome?.changes === 'bigint'
+              ? outcome.changes
+              : outcome?.rowsAffected;
+            const affected = typeof rawAffected === 'number' || typeof rawAffected === 'bigint'
+              ? Number(rawAffected)
+              : undefined;
+            if (affected === undefined || affected > 0) {
+              result.pushed += 1;
+            } else {
+              result.conflicts += 1;
+              result.errors.push({
+                record: statementsToExecute[i]!.record,
+                error: 'write_conflict: server owner or version changed concurrently'
+              });
+            }
+          }
+        } else {
+          result.pushed = statementsToExecute.length;
         }
       }
 
@@ -648,12 +689,12 @@ export class TursoAdapter extends BaseAdapter {
     }
   }
 
-  private async exec(sql: string, params: unknown[] = []): Promise<void> {
+  private async exec(sql: string, params: unknown[] = []): Promise<unknown> {
     if (this.useHttp) {
       throw new Error('exec() is not supported in HTTP mode. Use the adapter methods directly.');
     }
     const stmt = this.client!.prepare(sql);
-    await Promise.resolve(stmt.run(...params));
+    return await Promise.resolve(stmt.run(...params));
   }
 
   private async queryAll<R>(

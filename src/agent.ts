@@ -112,71 +112,95 @@ export function TaskList() {
   );
 }`,
 
-    syncRouteAstro: `// src/pages/api/sync/[...table].ts (Astro)
+syncRouteAstro: `// src/pages/api/sync/[...table].ts (Astro)
 import type { APIRoute } from 'astro';
 import { createClient } from '@libsql/client';
 import { createSyncHandler } from 'idb-activerecord/server';
+import { TursoAdapter } from 'idb-activerecord/turso-adapter';
+import { verifySessionToken } from '../../lib/auth'; // Clerk/Auth.js/etc.
 
 const client = createClient({
   url: import.meta.env.TURSO_DATABASE_URL,
   authToken: import.meta.env.TURSO_AUTH_TOKEN
 });
+const adapter = new TursoAdapter();
+await adapter.connect({ client });
 
-export const ALL: APIRoute = createSyncHandler({
-  client,
+const sync = createSyncHandler({
+  adapter,
   basePath: '/api/sync',
   autoProvision: true,
   getSessionUser: async (req) => {
-    // Return verified user ID or null for 401 Unauthorized
-    const authHeader = req.headers.get('Authorization');
-    return authHeader ? 'verified-user-id' : null;
+    const auth = req.headers.get('authorization');
+    if (!auth?.startsWith('Bearer ')) return null;
+    const session = await verifySessionToken(auth.slice('Bearer '.length));
+    return session?.userId ?? null;
   }
-});`,
+});
+
+export const ALL: APIRoute = ({ request }) => sync.handler(request);`,
 
     syncRouteNext: `// src/app/api/sync/[...table]/route.ts (Next.js App Router)
 import { createClient } from '@libsql/client';
 import { createSyncHandler } from 'idb-activerecord/server';
+import { TursoAdapter } from 'idb-activerecord/turso-adapter';
+import { verifySessionToken } from '@/lib/auth'; // Clerk/Auth.js/etc.
 
 const client = createClient({
   url: process.env.TURSO_DATABASE_URL!,
   authToken: process.env.TURSO_AUTH_TOKEN!
 });
+const adapter = new TursoAdapter();
+await adapter.connect({ client });
 
-const handler = createSyncHandler({
-  client,
+const sync = createSyncHandler({
+  adapter,
   basePath: '/api/sync',
   autoProvision: true,
   getSessionUser: async (req) => {
-    // Extract session from Clerk / NextAuth / headers
     const auth = req.headers.get('authorization');
-    return auth?.replace('Bearer ', '') || null;
+    if (!auth?.startsWith('Bearer ')) return null;
+    const session = await verifySessionToken(auth.slice('Bearer '.length));
+    return session?.userId ?? null;
   }
 });
 
-export { handler as GET, handler as POST, handler as DELETE };`,
+export const GET = sync.GET;
+export const POST = sync.POST;
+export const DELETE = sync.DELETE;
+export const OPTIONS = sync.OPTIONS;`,
 
     syncRouteHono: `// server.ts (Hono)
 import { Hono } from 'hono';
 import { createClient } from '@libsql/client';
 import { createSyncHandler } from 'idb-activerecord/server';
+import { TursoAdapter } from 'idb-activerecord/turso-adapter';
+import { verifySessionToken } from './auth'; // Clerk/Auth.js/etc.
 
 const app = new Hono();
 const client = createClient({
   url: process.env.TURSO_DATABASE_URL!,
   authToken: process.env.TURSO_AUTH_TOKEN!
 });
+const adapter = new TursoAdapter();
+await adapter.connect({ client });
 
-const syncHandler = createSyncHandler({
-  client,
+const sync = createSyncHandler({
+  adapter,
   basePath: '/api/sync',
   autoProvision: true,
-  getSessionUser: async (req) => req.headers.get('x-user-id')
+  getSessionUser: async (req) => {
+    const auth = req.headers.get('authorization');
+    if (!auth?.startsWith('Bearer ')) return null;
+    const session = await verifySessionToken(auth.slice('Bearer '.length));
+    return session?.userId ?? null;
+  }
 });
 
-app.all('/api/sync/*', (c) => syncHandler(c.req.raw));
+app.all('/api/sync/*', (c) => sync.handler(c.req.raw));
 export default app;`,
 
-    backfillSync: `// Staging pre-existing offline records for synchronization
+        backfillSync: `// Staging pre-existing offline records for synchronization
 const db = Database.getDefault();
 await db.connect();
 
@@ -363,7 +387,9 @@ const db = new Database('app', { storage: new TursoStorageAdapter({ client }) })
       solution:
         'Enable autoProvision: true in createSyncHandler, or declare static columns on your model so ensureTable can provision it.',
       codeFix: `// Server-side:
-createSyncHandler({ client, basePath: '/api/sync', autoProvision: true });
+const adapter = new TursoAdapter();
+await adapter.connect({ client });
+createSyncHandler({ adapter, basePath: '/api/sync', autoProvision: true });
 
 // Model-side:
 class Task extends ActiveRecord {
@@ -501,69 +527,79 @@ export class ${modelName} extends ActiveRecord<${modelName}> {
 }`;
 
     case 'sync-route': {
+      const adapterSetup = `const client = createClient({
+  url: process.env.TURSO_DATABASE_URL!,
+  authToken: process.env.TURSO_AUTH_TOKEN!
+});
+const adapter = new TursoAdapter();
+await adapter.connect({ client });`;
+
+      const sessionResolver = `async (req) => {
+    const auth = req.headers.get('authorization');
+    if (!auth?.startsWith('Bearer ')) return null;
+    const session = await verifySessionToken(auth.slice('Bearer '.length));
+    return session?.userId ?? null;
+  }`;
+
       if (framework === 'astro') {
         return `import type { APIRoute } from 'astro';
 import { createClient } from '@libsql/client';
 import { createSyncHandler } from 'idb-activerecord/server';
+import { TursoAdapter } from 'idb-activerecord/turso-adapter';
+import { verifySessionToken } from '../../lib/auth'; // Clerk/Auth.js/etc.
 
-const client = createClient({
-  url: import.meta.env.TURSO_DATABASE_URL,
-  authToken: import.meta.env.TURSO_AUTH_TOKEN
-});
+${adapterSetup.replace('process.env.TURSO_DATABASE_URL!', 'import.meta.env.TURSO_DATABASE_URL').replace('process.env.TURSO_AUTH_TOKEN!', 'import.meta.env.TURSO_AUTH_TOKEN')}
 
-export const ALL: APIRoute = createSyncHandler({
-  client,
+const sync = createSyncHandler({
+  adapter,
   basePath: '${basePath}',
   autoProvision: true,
-  getSessionUser: async (req) => {
-    const auth = req.headers.get('Authorization');
-    return auth ? 'user_session_id' : null;
-  }
-});`;
+  getSessionUser: ${sessionResolver}
+});
+
+export const ALL: APIRoute = ({ request }) => sync.handler(request);`;
       }
 
       if (framework === 'hono') {
         return `import { Hono } from 'hono';
 import { createClient } from '@libsql/client';
 import { createSyncHandler } from 'idb-activerecord/server';
+import { TursoAdapter } from 'idb-activerecord/turso-adapter';
+import { verifySessionToken } from './auth'; // Clerk/Auth.js/etc.
 
 const app = new Hono();
-const client = createClient({
-  url: process.env.TURSO_DATABASE_URL!,
-  authToken: process.env.TURSO_AUTH_TOKEN!
-});
+${adapterSetup}
 
-const handler = createSyncHandler({
-  client,
+const sync = createSyncHandler({
+  adapter,
   basePath: '${basePath}',
   autoProvision: true,
-  getSessionUser: async (req) => req.headers.get('x-user-id')
+  getSessionUser: ${sessionResolver}
 });
 
-app.all('${basePath}/*', (c) => handler(c.req.raw));
+app.all('${basePath}/*', (c) => sync.handler(c.req.raw));
 export default app;`;
       }
 
       // Next.js App Router default
       return `import { createClient } from '@libsql/client';
 import { createSyncHandler } from 'idb-activerecord/server';
+import { TursoAdapter } from 'idb-activerecord/turso-adapter';
+import { verifySessionToken } from '@/lib/auth'; // Clerk/Auth.js/etc.
 
-const client = createClient({
-  url: process.env.TURSO_DATABASE_URL!,
-  authToken: process.env.TURSO_AUTH_TOKEN!
-});
+${adapterSetup}
 
-const handler = createSyncHandler({
-  client,
+const sync = createSyncHandler({
+  adapter,
   basePath: '${basePath}',
   autoProvision: true,
-  getSessionUser: async (req) => {
-    const auth = req.headers.get('Authorization');
-    return auth?.replace('Bearer ', '') || null;
-  }
+  getSessionUser: ${sessionResolver}
 });
 
-export { handler as GET, handler as POST, handler as DELETE };`;
+export const GET = sync.GET;
+export const POST = sync.POST;
+export const DELETE = sync.DELETE;
+export const OPTIONS = sync.OPTIONS;`;
     }
 
     case 'client-sync':

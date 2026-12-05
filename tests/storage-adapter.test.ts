@@ -108,9 +108,9 @@ class MockSqliteDriver {
 
         let rest = trimmed.slice(endQuote + 1).trim();
 
-        // Check for WHERE id = ? LIMIT 1 fast path
-        if (rest === 'WHERE id = ? LIMIT 1') {
-          const row = t.rows.find(r => r.id === args[0]);
+        // Check for WHERE id = ? soft-delete-aware fast path
+        if (rest === "WHERE id = ? AND (_deletedAt IS NULL OR _deletedAt = '') LIMIT 1") {
+          const row = t.rows.find(r => r.id === args[0] && (r._deletedAt == null || r._deletedAt === ''));
           return row ? [row] : [];
         }
 

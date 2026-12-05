@@ -242,6 +242,7 @@ export class SyncEngine {
     onProgress('Pushing local changes...');
     const pushResult = await this.pushChanges(table, adapter);
     result.pushed = pushResult.pushed;
+    result.conflicts = pushResult.conflicts;
     result.errors.push(...pushResult.errors);
 
     // 3. Pull remote changes
@@ -252,7 +253,7 @@ export class SyncEngine {
     // 4. Merge remote into local with conflict resolution
     onProgress('Merging changes...');
     const mergeResult = await this.mergeChanges(table, remoteRecords, adapter, strategy);
-    result.conflicts = mergeResult.conflicts;
+    result.conflicts += mergeResult.conflicts;
     result.errors.push(...mergeResult.errors);
 
     // 5. Update sync metadata
@@ -319,12 +320,28 @@ export class SyncEngine {
     const pushResult = await adapter.push(payload, { table });
 
     result.pushed = pushResult.pushed;
+    result.conflicts = pushResult.conflicts;
     result.errors = pushResult.errors;
 
-    // Mark all pending changes as synced
-    const syncedIds = pending.map(c => c.id!).filter(Boolean);
-    await this.markChangesSynced(syncedIds);
-    await this.pruneSyncedChanges(table);
+    const failedRecordIds = new Set<string>();
+    let hasUnattributedError = false;
+    for (const error of pushResult.errors) {
+      const errorRecord = error.record as { id?: unknown } | null | undefined;
+      if (errorRecord && errorRecord.id !== undefined && errorRecord.id !== null) {
+        failedRecordIds.add(String(errorRecord.id));
+      } else {
+        hasUnattributedError = true;
+      }
+    }
+
+    if (!hasUnattributedError) {
+      const syncedIds = pending
+        .filter(c => !failedRecordIds.has(c.recordId))
+        .map(c => c.id!)
+        .filter(Boolean);
+      await this.markChangesSynced(syncedIds);
+      await this.pruneSyncedChanges(table);
+    }
 
     return result;
   }

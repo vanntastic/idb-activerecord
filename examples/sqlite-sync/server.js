@@ -40,6 +40,9 @@ await adapter.connect({ client: db });
 const server = new SyncServer({
   port: PORT,
   adapter,
+  // Local demo only: this permits the browser demo's owner_id query parameter.
+  // Production deployments must configure getSessionUser/auth instead.
+  allowUnauthenticatedDevMode: true,
   // Customize migrations endpoint to track in SQLite
   routes: {
     postMigrations: async (req, res, body) => {
