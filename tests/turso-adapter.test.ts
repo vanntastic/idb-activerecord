@@ -424,6 +424,22 @@ describe('TursoAdapter', () => {
       ).rejects.toThrow(/Invalid table name/i);
     });
 
+    it('supports relative base URLs while preserving the sync route prefix', async () => {
+      const httpAdapter = new TursoAdapter();
+      await httpAdapter.connect({ url: '/api/sync' });
+
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+        ok: true,
+        json: async () => []
+      } as Response);
+
+      await httpAdapter.pull({ table: 'tasks' });
+      const requested = new URL(String(fetchSpy.mock.calls[0][0]));
+      expect(requested.pathname).toBe('/api/sync/tasks');
+
+      fetchSpy.mockRestore();
+    });
+
     it('accepts valid table names in HTTP mode', async () => {
       const httpAdapter = new TursoAdapter();
       await httpAdapter.connect({ url: 'http://localhost:3000', endpointPattern: '/{table}' });

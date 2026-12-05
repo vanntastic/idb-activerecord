@@ -163,6 +163,23 @@ export class TursoAdapter extends BaseAdapter {
     this.updateState({ status: SyncStatus.IDLE });
   }
 
+  private resolveHttpUrl(endpoint: string): URL {
+    const rawBase = this.httpUrl!;
+    let base: URL;
+    if (/^[a-z][a-z0-9+.-]*:/i.test(rawBase)) {
+      base = new URL(rawBase);
+    } else if (typeof window !== 'undefined' && window.location?.origin) {
+      base = new URL(rawBase, window.location.origin);
+    } else {
+      throw new Error('Relative sync URLs require a browser location; use an absolute URL in non-browser environments.');
+    }
+    if (!base.pathname.endsWith('/')) {
+      base.pathname = `${base.pathname}/`;
+    }
+    const relativeEndpoint = endpoint.startsWith('/') ? endpoint.slice(1) : endpoint;
+    return new URL(relativeEndpoint, base);
+  }
+
   private async getHttpHeaders(extraHeaders?: Record<string, string>): Promise<Record<string, string>> {
     const authHeaders = (this.config as TursoAdapterConfig).getAuthHeaders
       ? await (this.config as TursoAdapterConfig).getAuthHeaders!()
@@ -204,7 +221,7 @@ export class TursoAdapter extends BaseAdapter {
 
     if (this.useHttp) {
       // HTTP mode: POST /schema to create/alter table
-      const url = this.httpUrl! + '/schema';
+      const url = this.resolveHttpUrl('/schema').toString();
       const body = JSON.stringify({ name: table, columns: cols, indexes: idxs });
       const headers = await this.getHttpHeaders();
       const res = await fetch(url, {
@@ -280,7 +297,7 @@ export class TursoAdapter extends BaseAdapter {
         }
         const safeTable = encodeURIComponent(query.table);
         const endpoint = this.httpEndpointPattern!.replace('{table}', safeTable);
-        const url = new URL(endpoint, this.httpUrl);
+        const url = this.resolveHttpUrl(endpoint);
         if (query.cursor) {
           url.searchParams.set('cursor', query.cursor);
         } else if (query.since) {
@@ -455,7 +472,7 @@ export class TursoAdapter extends BaseAdapter {
       if (this.useHttp) {
         // HTTP mode: POST /:table with records
         const endpoint = this.httpEndpointPattern!.replace('{table}', table);
-        const url = this.httpUrl! + endpoint;
+        const url = this.resolveHttpUrl(endpoint).toString();
         const headers = await this.getHttpHeaders();
         const res = await fetch(url, {
           method: 'POST',
@@ -640,7 +657,7 @@ export class TursoAdapter extends BaseAdapter {
 
     if (this.useHttp) {
       // HTTP mode: GET /schema/:table
-      const url = this.httpUrl! + `/schema/${table}`;
+      const url = this.resolveHttpUrl(`/schema/${table}`).toString();
       const headers = await this.getHttpHeaders();
       const res = await fetch(url, {
         headers,

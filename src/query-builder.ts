@@ -59,13 +59,12 @@ export class QueryBuilder<T> {
     await this.ensureConnection();
 
     if (this.storage) {
-      const isSoftDelete = this.modelClass?.isSoftDeleteEnabled ?? true;
       const rows = await this.storage.getAll(this.tableName, {
         where: this.conditions,
         orderBy: this.orderByClause,
         limit: this.limitValue,
         offset: this.offsetValue,
-        includeDeleted: !isSoftDelete
+        includeDeleted: false
       });
 
       if (this.modelClass) {
@@ -92,10 +91,7 @@ export class QueryBuilder<T> {
         let results = request.result;
 
         // Filter out soft-deleted records (check _deletedAt field on raw data)
-        const isSoftDelete = this.modelClass?.isSoftDeleteEnabled ?? true;
-        if (isSoftDelete) {
-          results = results.filter((item: any) => !item._deletedAt);
-        }
+        results = results.filter((item: any) => !item._deletedAt);
 
         // Apply conditions
         results = results.filter((item: any) => {
@@ -179,6 +175,19 @@ export class QueryBuilder<T> {
     await this.ensureConnection();
     const results = await this.all();
 
+    if (this.modelClass) {
+      for (const item of results as any[]) {
+        if (typeof item.update === 'function') {
+          await item.update(data);
+        } else if (this.storage) {
+          await this.storage.put(this.tableName, { ...item, ...data });
+        } else {
+          throw new Error('Hydrated model instance does not support update');
+        }
+      }
+      return;
+    }
+
     if (this.storage) {
       for (const item of results) {
         await this.storage.put(this.tableName, { ...item, ...data });
@@ -213,6 +222,17 @@ export class QueryBuilder<T> {
   async destroyAll(): Promise<void> {
     await this.ensureConnection();
     const results = await this.all();
+
+    if (this.modelClass) {
+      for (const item of results as any[]) {
+        if (typeof item.destroy === 'function') {
+          await item.destroy();
+        } else {
+          throw new Error('Hydrated model instance does not support destroy');
+        }
+      }
+      return;
+    }
 
     if (this.storage) {
       const isSoftDelete = this.modelClass?.isSoftDeleteEnabled ?? false;

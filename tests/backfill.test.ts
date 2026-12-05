@@ -166,6 +166,28 @@ describe('Existing POC Data Backfill (db.backfillSync)', () => {
     expect(tablesQueued).toEqual(['notes', 'tasks']);
   });
 
+  it('remains idempotent after a successful sync prunes the original outbox entries', async () => {
+    const tasksStore = mockDb.transaction(['tasks'], 'readwrite').objectStore('tasks');
+    tasksStore.add({ id: 'task-ack', title: 'Already synced after backfill' });
+
+    await db.backfillSync('tasks');
+    const adapter = new MockRemoteAdapter();
+    await adapter.connect();
+    const syncResult = await db.sync('tasks', adapter);
+    expect(syncResult.pushed).toBe(1);
+
+    const secondRun = await db.backfillSync('tasks');
+    expect(secondRun.queuedCount).toBe(0);
+    expect(secondRun.skippedCount).toBe(1);
+
+    const changesStore = mockDb.transaction(['__sync_changes'], 'readonly').objectStore('__sync_changes');
+    const changes = await new Promise<any[]>((resolve) => {
+      const req = changesStore.getAll();
+      req.onsuccess = () => resolve(req.result);
+    });
+    expect(changes.filter(c => !c.synced)).toHaveLength(0);
+  });
+
   it('pushes staged backfilled changes cleanly on subsequent sync()', async () => {
     const tasksStore = mockDb.transaction(['tasks'], 'readwrite').objectStore('tasks');
     tasksStore.add({ id: 'task-backfill-sync', title: 'To Sync to Cloud' });

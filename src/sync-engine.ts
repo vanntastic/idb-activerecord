@@ -31,6 +31,7 @@ export interface SyncMeta {
   lastPushAt: string | null;
   lastPullAt: string | null;
   lastSyncCursor: string | null;
+  syncedRecordIds?: string[];
 }
 
 export interface SyncChange {
@@ -93,7 +94,8 @@ export class SyncEngine {
           table,
           lastPushAt: null,
           lastPullAt: null,
-          lastSyncCursor: null
+          lastSyncCursor: null,
+          syncedRecordIds: []
         });
       };
       req.onerror = () => reject(req.error);
@@ -335,11 +337,21 @@ export class SyncEngine {
     }
 
     if (!hasUnattributedError) {
-      const syncedIds = pending
-        .filter(c => !failedRecordIds.has(c.recordId))
+      const syncedChanges = pending.filter(c => !failedRecordIds.has(c.recordId));
+      const syncedIds = syncedChanges
         .map(c => c.id!)
         .filter(Boolean);
+      const syncedRecordIds = syncedChanges.map(c => String(c.recordId));
       await this.markChangesSynced(syncedIds);
+      if (syncedRecordIds.length > 0) {
+        const meta = await this.getSyncMeta(table);
+        await this.setSyncMeta(table, {
+          syncedRecordIds: Array.from(new Set([
+            ...(meta.syncedRecordIds ?? []),
+            ...syncedRecordIds
+          ]))
+        });
+      }
       await this.pruneSyncedChanges(table);
     }
 
@@ -360,6 +372,8 @@ export class SyncEngine {
     let cursor: string | undefined = undefined;
     let latestServerTime: string | null = null;
     let latestCursor: string | null = meta.lastSyncCursor ?? null;
+    let completed = false;
+    let incomplete = false;
 
     while (page < maxPages) {
       page++;
@@ -377,7 +391,17 @@ export class SyncEngine {
 
       const response = await adapter.pull(query);
       const records: any[] = Array.isArray(response) ? response : (response as any).records ?? [];
+      const respCursor = (response as any).cursor;
+      const respServerTime = (response as any).serverTime;
+      if (respServerTime) {
+        latestServerTime = respServerTime;
+      }
+      if (respCursor) {
+        latestCursor = respCursor;
+      }
+
       if (records.length === 0) {
+        completed = true;
         break;
       }
 
@@ -385,7 +409,7 @@ export class SyncEngine {
       if (cursor !== undefined && records.length > 0) {
         const firstId = String(records[0]?.id);
         if (seenIds.has(firstId)) {
-          // Adapter does not support cursor filtering; stop pagination
+          incomplete = true;
           break;
         }
       }
@@ -397,20 +421,13 @@ export class SyncEngine {
       }
       allRecords.push(...records);
 
-      const respCursor = (response as any).cursor;
-      const respServerTime = (response as any).serverTime;
-      if (respServerTime) {
-        latestServerTime = respServerTime;
-      }
-      if (respCursor) {
-        latestCursor = respCursor;
-      }
-
       const hasMoreExplicit = (response as any).hasMore;
       if (hasMoreExplicit === false) {
+        completed = true;
         break;
       }
       if (records.length < pageSize && hasMoreExplicit !== true) {
+        completed = true;
         break;
       }
 
@@ -422,11 +439,20 @@ export class SyncEngine {
         if (lastUpdated && last.id) {
           cursor = `${lastUpdated}__${last.id}`;
         } else {
+          incomplete = true;
           break;
         }
       } else {
+        incomplete = true;
         break;
       }
+    }
+
+    if (!completed && !incomplete) {
+      incomplete = true;
+    }
+    if (incomplete) {
+      throw new Error(`Incomplete pull for table ${table}; refusing to advance sync watermark`);
     }
 
     (allRecords as any).serverTime = latestServerTime;
@@ -596,6 +622,8 @@ export class SyncEngine {
 
     const pending = await this.getPendingChanges(table);
     const pendingRecordIds = new Set(pending.map(c => String(c.recordId)));
+    const meta = await this.getSyncMeta(table);
+    const syncedRecordIds = new Set(meta.syncedRecordIds ?? []);
 
     const records = await new Promise<any[]>((resolve, reject) => {
       const tx = this.db!.transaction([table], 'readonly');
@@ -613,7 +641,7 @@ export class SyncEngine {
 
     for (const record of records) {
       const recordId = String(record.id);
-      if (pendingRecordIds.has(recordId)) {
+      if (pendingRecordIds.has(recordId) || syncedRecordIds.has(recordId)) {
         skippedCount++;
         continue;
       }

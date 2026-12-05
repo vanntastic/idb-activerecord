@@ -142,6 +142,23 @@ export class SQLiteAdapter extends BaseAdapter {
     return stmt.all(...params) as R[];
   }
 
+  private resolveHttpUrl(endpoint: string): URL {
+    const rawBase = this.httpUrl!;
+    let base: URL;
+    if (/^[a-z][a-z0-9+.-]*:/i.test(rawBase)) {
+      base = new URL(rawBase);
+    } else if (typeof window !== 'undefined' && window.location?.origin) {
+      base = new URL(rawBase, window.location.origin);
+    } else {
+      throw new Error('Relative sync URLs require a browser location; use an absolute URL in non-browser environments.');
+    }
+    if (!base.pathname.endsWith('/')) {
+      base.pathname = `${base.pathname}/`;
+    }
+    const relativeEndpoint = endpoint.startsWith('/') ? endpoint.slice(1) : endpoint;
+    return new URL(relativeEndpoint, base);
+  }
+
   private buildUrl(table: string, queryParams: Record<string, string> = {}): string {
     const normalizedTable = table.trim();
     let endpoint: string;
@@ -157,7 +174,7 @@ export class SQLiteAdapter extends BaseAdapter {
       }
       endpoint = this.httpEndpointPattern!.replace('{table}', encodeURIComponent(normalizedTable));
     }
-    const url = new URL(endpoint, this.httpUrl!);
+    const url = this.resolveHttpUrl(endpoint);
     for (const [key, value] of Object.entries(queryParams)) {
       url.searchParams.set(key, value);
     }

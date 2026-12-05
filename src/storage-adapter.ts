@@ -46,6 +46,11 @@ export interface StorageAdapter {
  */
 export class IndexedDBStorageAdapter implements StorageAdapter {
   private db: IDBDatabase | null = null;
+  private transactionStack: Array<{
+    tx: IDBTransaction;
+    tableNames: string[];
+    mode: 'readonly' | 'readwrite';
+  }> = [];
 
   constructor(private dbOrName?: IDBDatabase | string, private version?: number) {
     if (typeof dbOrName === 'object' && dbOrName !== null) {
@@ -96,6 +101,21 @@ export class IndexedDBStorageAdapter implements StorageAdapter {
     return this.db;
   }
 
+  private activeStore(
+    tableName: string,
+    mode: 'readonly' | 'readwrite'
+  ): IDBObjectStore | null {
+    for (let i = this.transactionStack.length - 1; i >= 0; i--) {
+      const entry = this.transactionStack[i];
+      if (!entry.tableNames.includes(tableName)) continue;
+      if (mode === 'readwrite' && entry.mode !== 'readwrite') {
+        throw new Error(`Transaction for ${tableName} is readonly`);
+      }
+      return entry.tx.objectStore(tableName);
+    }
+    return null;
+  }
+
   async ensureStore(tableName: string, _options: StoreOptions = {}): Promise<void> {
     const db = this.requireDB();
     if (db.objectStoreNames.contains(tableName)) return;
@@ -106,8 +126,8 @@ export class IndexedDBStorageAdapter implements StorageAdapter {
   async get<T = any>(tableName: string, id: IDBValidKey): Promise<T | null> {
     const db = this.requireDB();
     return new Promise((resolve, reject) => {
-      const tx = db.transaction([tableName], 'readonly');
-      const store = tx.objectStore(tableName);
+      const store = this.activeStore(tableName, 'readonly') ??
+        db.transaction([tableName], 'readonly').objectStore(tableName);
       const request = store.get(id as any);
       request.onsuccess = () => resolve((request.result as T) ?? null);
       request.onerror = () => reject(request.error);
@@ -117,8 +137,8 @@ export class IndexedDBStorageAdapter implements StorageAdapter {
   async getAll<T = any>(tableName: string, query?: StorageQuery): Promise<T[]> {
     const db = this.requireDB();
     return new Promise((resolve, reject) => {
-      const tx = db.transaction([tableName], 'readonly');
-      const store = tx.objectStore(tableName);
+      const store = this.activeStore(tableName, 'readonly') ??
+        db.transaction([tableName], 'readonly').objectStore(tableName);
       const request = store.getAll();
 
       request.onsuccess = () => {
@@ -186,8 +206,8 @@ export class IndexedDBStorageAdapter implements StorageAdapter {
   async put<T = any>(tableName: string, record: T): Promise<T> {
     const db = this.requireDB();
     return new Promise((resolve, reject) => {
-      const tx = db.transaction([tableName], 'readwrite');
-      const store = tx.objectStore(tableName);
+      const store = this.activeStore(tableName, 'readwrite') ??
+        db.transaction([tableName], 'readwrite').objectStore(tableName);
       const request = store.put(record);
       request.onsuccess = () => resolve(record);
       request.onerror = () => reject(request.error);
@@ -197,8 +217,8 @@ export class IndexedDBStorageAdapter implements StorageAdapter {
   async delete(tableName: string, id: IDBValidKey): Promise<boolean> {
     const db = this.requireDB();
     return new Promise((resolve, reject) => {
-      const tx = db.transaction([tableName], 'readwrite');
-      const store = tx.objectStore(tableName);
+      const store = this.activeStore(tableName, 'readwrite') ??
+        db.transaction([tableName], 'readwrite').objectStore(tableName);
       const request = store.delete(id as any);
       request.onsuccess = () => resolve(true);
       request.onerror = () => reject(request.error);
@@ -208,8 +228,8 @@ export class IndexedDBStorageAdapter implements StorageAdapter {
   async clear(tableName: string): Promise<void> {
     const db = this.requireDB();
     return new Promise((resolve, reject) => {
-      const tx = db.transaction([tableName], 'readwrite');
-      const store = tx.objectStore(tableName);
+      const store = this.activeStore(tableName, 'readwrite') ??
+        db.transaction([tableName], 'readwrite').objectStore(tableName);
       const request = store.clear();
       request.onsuccess = () => resolve();
       request.onerror = () => reject(request.error);
@@ -223,16 +243,42 @@ export class IndexedDBStorageAdapter implements StorageAdapter {
   ): Promise<R> {
     const db = this.requireDB();
     const tx = db.transaction(tableNames, mode);
+    const entry = { tx, tableNames, mode };
+    this.transactionStack.push(entry);
+
+    let settled = false;
+    const completion = new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => {
+        settled = true;
+        resolve();
+      };
+      tx.onerror = () => {
+        settled = true;
+        reject(tx.error);
+      };
+      tx.onabort = () => {
+        settled = true;
+        reject(tx.error ?? new Error('Transaction aborted'));
+      };
+    });
+
+    let callbackFinished = false;
     try {
       const result = await callback();
-      await new Promise<void>((resolve, reject) => {
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => reject(tx.error);
-      });
+      callbackFinished = true;
+      await completion;
       return result;
     } catch (err) {
-      tx.abort();
+      if (!callbackFinished && !settled) {
+        completion.catch(() => {});
+        try {
+          tx.abort();
+        } catch {}
+      }
       throw err;
+    } finally {
+      const index = this.transactionStack.indexOf(entry);
+      if (index >= 0) this.transactionStack.splice(index, 1);
     }
   }
 }

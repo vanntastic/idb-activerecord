@@ -286,5 +286,15 @@ erDiagram
         expect(out).toContain('USAGE:');
       }
     });
+
+    it('executes through an npm-style symlink without errors', () => {
+      const cliPath = path.resolve('dist/cli.js');
+      if (fs.existsSync(cliPath)) {
+        const linkPath = path.join(tempDir, 'idb-activerecord');
+        fs.symlinkSync(cliPath, linkPath);
+        const out = execFileSync(linkPath, ['--version'], { encoding: 'utf-8' });
+        expect(out).toContain('idb-activerecord v');
+      }
+    });
   });
 });

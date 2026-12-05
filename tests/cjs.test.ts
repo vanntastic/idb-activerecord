@@ -91,6 +91,25 @@ describe('CommonJS (CJS) Compatibility Smoke Tests', () => {
     expect(typeof mod.useLiveQuery).toBe('function');
   });
 
+  it('shares live-query mutation notifications across CJS subpath bundles', async () => {
+    const indexMod = require(path.resolve('dist/cjs/index.cjs'));
+    const reactMod = require(path.resolve('dist/cjs/react.cjs'));
+
+    let refreshes = 0;
+    const store = reactMod.createLiveQuery(async () => [], { debounceMs: 1 });
+    const unsubscribe = store.subscribe(() => {
+      refreshes++;
+    });
+
+    await new Promise(r => setTimeout(r, 15));
+    expect(refreshes).toBe(1);
+
+    indexMod.ActiveRecord.notifySubscribers({ table: 'tasks', action: 'update' });
+    await new Promise(r => setTimeout(r, 25));
+    expect(refreshes).toBeGreaterThan(1);
+    unsubscribe();
+  });
+
   it('requires schema-export (dist/cjs/schema-export.cjs)', () => {
     const schemaPath = path.resolve('dist/cjs/schema-export.cjs');
     expect(fs.existsSync(schemaPath)).toBe(true);

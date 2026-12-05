@@ -45,6 +45,19 @@ describe('Reactive UI Hook & Framework-Agnostic Store', () => {
       unsubscribe();
     });
 
+    it('delivers query failures to onError without an unhandled background rejection', async () => {
+      const failure = new Error('query failed');
+      const errors: Error[] = [];
+      const store = createLiveQuery(async () => {
+        throw failure;
+      }, { debounceMs: 5, onError: err => errors.push(err) });
+
+      const unsubscribe = store.subscribe(() => {});
+      await new Promise(r => setTimeout(r, 25));
+      expect(errors).toEqual([failure]);
+      unsubscribe();
+    });
+
     it('refreshes when SyncEngine notifies sync action', async () => {
       const store = createLiveQuery(() => LiveTask.all(), { debounceMs: 10 });
       const values: any[][] = [];

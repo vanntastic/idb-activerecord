@@ -51,7 +51,8 @@ export function useLiveQuery<T>(
 
     const store = createLiveQuery<T>(() => queryFnRef.current(), {
       debounceMs: optionsRef.current.debounceMs ?? 30,
-      initialValue: optionsRef.current.initialValue
+      initialValue: optionsRef.current.initialValue,
+      onError: (err) => optionsRef.current.onError?.(err)
     });
 
     const unsubscribe = store.subscribe((latestData) => {

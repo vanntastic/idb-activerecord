@@ -18,7 +18,7 @@ test.describe('Turso Sync Demo', () => {
 
   async function fullSync(page: Page): Promise<void> {
     await page.click('button:has-text("Full Sync")');
-    await expect(page.locator('#lastAction')).toContainText(/Sync (complete|failed)/i, {
+    await expect(page.locator('#lastAction')).toContainText(/Sync complete/i, {
       timeout: 15000,
     });
   }
@@ -42,6 +42,8 @@ test.describe('Turso Sync Demo', () => {
     await expect(page.locator('#taskList')).toContainText(title);
 
     await fullSync(page);
+    await clearLocal(page);
+    await fullSync(page);
     await expect(page.locator('#taskList')).toContainText(title);
   });
 
@@ -55,6 +57,8 @@ test.describe('Turso Sync Demo', () => {
     await expect(page.locator('#noteList')).toContainText(content);
 
     await fullSync(page);
+    await clearLocal(page);
+    await fullSync(page);
     await expect(page.locator('#noteList')).toContainText(content);
   });
 
@@ -67,6 +71,8 @@ test.describe('Turso Sync Demo', () => {
 
     await expect(page.locator('#labelList')).toContainText(name);
 
+    await fullSync(page);
+    await clearLocal(page);
     await fullSync(page);
     await expect(page.locator('#labelList')).toContainText(name);
   });

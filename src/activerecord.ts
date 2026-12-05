@@ -52,9 +52,20 @@ export interface MutationEvent {
   record?: any;
 }
 
+const SHARED_SUBSCRIBERS_KEY = Symbol.for('idb-activerecord.mutation-subscribers');
+
+function sharedMutationSubscribers(): Set<(event: MutationEvent) => void> {
+  const root = globalThis as any;
+  if (!root[SHARED_SUBSCRIBERS_KEY]) {
+    root[SHARED_SUBSCRIBERS_KEY] = new Set<(event: MutationEvent) => void>();
+  }
+  return root[SHARED_SUBSCRIBERS_KEY];
+}
+
 export interface LiveQueryOptions {
   debounceMs?: number;
   initialValue?: any;
+  onError?: (err: Error) => void;
 }
 
 export interface LiveQueryStore<T> {
@@ -113,7 +124,7 @@ export class ActiveRecord<_T = any> {
   /** Global sensible defaults for all ActiveRecord models. */
   static defaults: ActiveRecordDefaults = {};
 
-  private static subscribers: Set<(event: MutationEvent) => void> = new Set();
+  private static subscribers: Set<(event: MutationEvent) => void> = sharedMutationSubscribers();
 
   /**
    * Optional explicit column declarations. When set, these are the source of
@@ -1070,16 +1081,29 @@ export function createLiveQuery<T>(
       }
       return data;
     } catch (err) {
-      console.error('createLiveQuery query error:', err);
-      throw err;
+      const error = err instanceof Error ? err : new Error(String(err));
+      if (options.onError) {
+        try {
+          options.onError(error);
+        } catch (callbackErr) {
+          console.error('createLiveQuery onError callback error:', callbackErr);
+        }
+      } else {
+        console.error('createLiveQuery query error:', error);
+      }
+      throw error;
     }
+  }
+
+  function refreshInBackground(): void {
+    refresh().catch(() => undefined);
   }
 
   function scheduleRefresh(): void {
     if (timer) clearTimeout(timer);
     timer = setTimeout(() => {
       timer = null;
-      refresh();
+      refreshInBackground();
     }, debounceMs);
   }
 
@@ -1092,7 +1116,7 @@ export function createLiveQuery<T>(
         unsubscribeActiveRecord = ActiveRecord.subscribe(() => {
           scheduleRefresh();
         });
-        refresh();
+        refreshInBackground();
       } else if (currentSnapshot !== undefined) {
         callback(currentSnapshot);
       }

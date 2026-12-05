@@ -251,6 +251,24 @@ describe('Pluggable Storage Adapters', () => {
       await adapter.connect();
     });
 
+    it('routes transaction callback operations through the outer transaction and aborts it on failure', async () => {
+      const originalTransaction = mockDb.transaction.bind(mockDb);
+      const transactions: any[] = [];
+      mockDb.transaction = (storeNames: any, mode?: any) => {
+        const tx = originalTransaction(storeNames, mode);
+        transactions.push(tx);
+        return tx;
+      };
+
+      await expect(adapter.transaction(['items'], 'readwrite', async () => {
+        await adapter.put('items', { id: 'item_tx', name: 'Transactional' });
+        throw new Error('force rollback');
+      })).rejects.toThrow('force rollback');
+
+      expect(transactions).toHaveLength(1);
+      expect(transactions[0].aborted).toBe(true);
+    });
+
     it('performs CRUD operations on IndexedDB', async () => {
       await adapter.put('items', { id: 'item_1', name: 'Keyboard', price: 99 });
       const record = await adapter.get<{ id: string; name: string }>('items', 'item_1');

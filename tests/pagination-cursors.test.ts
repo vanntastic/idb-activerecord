@@ -140,6 +140,21 @@ describe('Paginated Remote Pulls & Server Cursors', () => {
     expect(meta.lastPullAt).toBe('2026-11-25T18:45:00.000Z');
   });
 
+  it('captures serverTime even when the pull page is empty', async () => {
+    const adapter = new PaginatedMockAdapter();
+    adapter.serverTimeToReturn = '2026-11-25T19:00:00.000Z';
+    await adapter.connect();
+    adapter.records = [];
+
+    const pulled = await engine.pullChanges('tasks', adapter);
+    expect(pulled).toHaveLength(0);
+    expect((pulled as any).serverTime).toBe('2026-11-25T19:00:00.000Z');
+
+    await engine.sync('tasks', adapter);
+    const meta = await engine.getSyncMeta('tasks');
+    expect(meta.lastPullAt).toBe('2026-11-25T19:00:00.000Z');
+  });
+
   it('composite cursor (updatedAt + id) ensures records with identical timestamps are not skipped across page boundaries', async () => {
     const adapter = new PaginatedMockAdapter();
     await adapter.connect();

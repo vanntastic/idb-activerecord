@@ -8,7 +8,6 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   exportSchemaToSQL,
@@ -212,11 +211,10 @@ async function loadInput(inputPath: string): Promise<any> {
       );
     }
 
-    const tempDir = os.tmpdir();
-    const tempFile = path.join(
-      tempDir,
-      `idb-cli-${Date.now()}-${Math.random().toString(36).slice(2)}.mjs`
+    const tempDir = await fs.promises.mkdtemp(
+      path.join(path.dirname(resolved), '.idb-cli-')
     );
+    const tempFile = path.join(tempDir, 'input.mjs');
 
     try {
       await esbuild.build({
@@ -237,7 +235,7 @@ async function loadInput(inputPath: string): Promise<any> {
       return extractModelsOrDb(mod);
     } finally {
       try {
-        await fs.promises.unlink(tempFile);
+        await fs.promises.rm(tempDir, { recursive: true, force: true });
       } catch {}
     }
   }
@@ -382,7 +380,10 @@ function isDirectRun(): boolean {
   const scriptPath = path.resolve(process.argv[1]);
   try {
     if (typeof import.meta !== 'undefined' && (import.meta as any).url) {
-      return fileURLToPath((import.meta as any).url) === scriptPath;
+      const modulePath = fileURLToPath((import.meta as any).url);
+      const canonicalScriptPath = fs.realpathSync.native(scriptPath);
+      const canonicalModulePath = fs.realpathSync.native(modulePath);
+      return canonicalModulePath === canonicalScriptPath;
     }
   } catch {}
   return false;
