@@ -164,10 +164,18 @@ BREAKING CHANGE: where(field, value) now requires explicit operator as second ar
 
 ## Publishing
 
+Version bumps are automated; npm publish is manual.
+
+1. On every push to `main`, release-please maintains a release PR (`chore(main): release x.y.z`) with the version bump + changelog.
+2. Merging that PR tags `vX.Y.Z` and creates the GitHub release.
+3. Publishing to npm is then done manually from an up-to-date `main` checkout:
+
 ```bash
 npm run build          # always runs automatically via prepublishOnly
 npm publish
 ```
+
+`.release-please-manifest.json` is release-please's source of truth for the current version — if a release is ever cut by hand, keep the manifest in sync.
 
 The CDN bundle is automatically available on jsDelivr after publish:
 ```
