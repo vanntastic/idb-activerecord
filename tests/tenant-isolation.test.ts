@@ -1,9 +1,12 @@
 import { describe, it, expect } from 'vitest';
-import { DatabaseSync } from 'node:sqlite';
 import { SQLiteAdapter } from '../src/adapters/sqlite-adapter';
 import { createSyncHandler } from '../src/server';
 
+const DatabaseSync = (process as any).getBuiltinModule?.('node:sqlite')?.DatabaseSync;
+const sqliteIt = DatabaseSync ? it : it.skip;
+
 async function makeAdapter() {
+  if (!DatabaseSync) throw new Error('node:sqlite is unavailable in this Node runtime');
   const db = new DatabaseSync(':memory:');
   const adapter = new SQLiteAdapter();
   await adapter.connect({ client: db as any });
@@ -19,7 +22,7 @@ async function makeAdapter() {
 }
 
 describe('tenant isolation against real SQLite upserts', () => {
-  it('does not overwrite another tenant row even when the client inflates _version', async () => {
+  sqliteIt('does not overwrite another tenant row even when the client inflates _version', async () => {
     const { db, adapter } = await makeAdapter();
     await adapter.push([
       { id: 'victim-1', title: 'victim', _version: 1, owner_id: 'alice', updatedAt: new Date().toISOString() } as any
@@ -37,7 +40,7 @@ describe('tenant isolation against real SQLite upserts', () => {
     await adapter.disconnect();
   });
 
-  it('uses a strictly increasing server version for honest optimistic concurrency', async () => {
+  sqliteIt('uses a strictly increasing server version for honest optimistic concurrency', async () => {
     const { adapter } = await makeAdapter();
     await adapter.push([
       { id: 'task-1', title: 'v1', _version: 1, owner_id: 'alice', updatedAt: new Date().toISOString() } as any
@@ -58,7 +61,7 @@ describe('tenant isolation against real SQLite upserts', () => {
     await adapter.disconnect();
   });
 
-  it('does not let DELETE fabricate a tombstone over another tenant row', async () => {
+  sqliteIt('does not let DELETE fabricate a tombstone over another tenant row', async () => {
     const { db, adapter } = await makeAdapter();
     await adapter.push([
       { id: 'victim-1', title: 'victim', _version: 1, owner_id: 'alice', updatedAt: new Date().toISOString() } as any
