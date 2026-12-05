@@ -99,7 +99,7 @@ async function init() {
       onError: (table, err) => logAction(`❌ Auto-sync ${table} failed: ${err.message}`)
     });
   } catch (err) {
-    logAction(`⚠️ Could not connect to ${API_URL}. Run: npm run example:turso-api`);
+    logAction(`⚠️ Could not connect to ${API_URL}. Run: npm run example:turso`);
     console.error(err);
   }
 
