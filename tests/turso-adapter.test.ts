@@ -16,6 +16,7 @@ interface FakeTable {
 
 class MockSqliteClient implements TursoClient {
   tables: Map<string, FakeTable> = new Map();
+  sequences: Map<string, number> = new Map();
   /** Every SQL call recorded as { sql, params }. */
   log: { sql: string; params: unknown[] }[] = [];
 
@@ -36,6 +37,21 @@ class MockSqliteClient implements TursoClient {
 
   private execute(sql: string, params: unknown[]): any[] {
     const trimmed = sql.trim();
+
+    if (/^CREATE TABLE IF NOT EXISTS __sync_sequences/i.test(trimmed)) {
+      return [];
+    }
+
+    if (/^INSERT INTO __sync_sequences/i.test(trimmed)) {
+      const table = String(params[0]);
+      this.sequences.set(table, (this.sequences.get(table) ?? 0) + 1);
+      return [];
+    }
+
+    if (/^SELECT value FROM __sync_sequences WHERE table_name = \?$/i.test(trimmed)) {
+      const value = this.sequences.get(String(params[0])) ?? 0;
+      return value > 0 ? [{ value }] : [];
+    }
 
     // sqlite_master existence check
     const masterMatch = /^SELECT name FROM sqlite_master WHERE type='table' AND name = \?$/i.exec(trimmed);
@@ -70,17 +86,17 @@ class MockSqliteClient implements TursoClient {
       return [];
     }
 
-    // SELECT version FROM "foo" WHERE id = ?
-    const selectVersion = /^SELECT version FROM "([^"]+)" WHERE id = \?$/i.exec(trimmed);
+    // SELECT version, owner_id FROM "foo" WHERE id = ?
+    const selectVersion = /^SELECT version, owner_id FROM "([^"]+)" WHERE id = \?$/i.exec(trimmed);
     if (selectVersion) {
       const t = this.tables.get(selectVersion[1]!);
       if (!t) return [];
       const row = t.rows.find(r => r.id === params[0]);
-      return row ? [{ version: row.version }] : [];
+      return row ? [{ version: row.version, owner_id: row.owner_id }] : [];
     }
 
-    // SELECT * FROM "foo" WHERE ... ORDER BY id ASC [LIMIT N] [OFFSET N]
-    const selectMatch = /^SELECT \* FROM "([^"]+)"(?: WHERE ([\s\S]+?))? ORDER BY id ASC(?: LIMIT \d+)?(?: OFFSET \d+)?$/i.exec(trimmed);
+    // SELECT * FROM "foo" WHERE ... ORDER BY [updatedAt ASC, ]id ASC [LIMIT N] [OFFSET N]
+    const selectMatch = /^SELECT \* FROM "([^"]+)"(?: WHERE ([\s\S]+?))? ORDER BY (?:(?:updatedAt|COALESCE\(sync_seq, 0\)) ASC,\s*)?id ASC(?: LIMIT \d+)?(?: OFFSET \d+)?$/i.exec(trimmed);
     if (selectMatch) {
       const t = this.tables.get(selectMatch[1]!);
       if (!t) return [];
@@ -106,14 +122,25 @@ class MockSqliteClient implements TursoClient {
     }
 
     // INSERT INTO "foo" (...) VALUES (...) [ON CONFLICT(id) DO UPDATE SET ...]
-    const insertMatch = /^INSERT INTO "([^"]+)" \(([^)]+)\) VALUES \(([^)]+)\)( ON CONFLICT\(id\) DO UPDATE SET .+)?$/i.exec(trimmed);
-    if (insertMatch) {
-      const t = this.tables.get(insertMatch[1]!);
-      if (!t) throw new Error(`no such table: ${insertMatch[1]}`);
-      const cols = insertMatch[2]!.split(',').map(s => s.trim().replace(/^"|"$/g, ''));
+    if (/^INSERT INTO "/i.test(trimmed) && !/^INSERT INTO __sync_sequences/i.test(trimmed)) {
+      const tableMatch = /^INSERT INTO "([^"]+)" \(([^)]+)\) VALUES \(/i.exec(trimmed);
+      if (!tableMatch) throw new Error(`bad insert SQL: ${trimmed}`);
+      const tableName = tableMatch[1]!;
+      const t = this.tables.get(tableName);
+      if (!t) throw new Error(`no such table: ${tableName}`);
+      const cols = tableMatch[2]!.split(',').map(part => part.trim().replace(/^"|"$/g, ''));
+      const valuesStart = tableMatch[0].length;
+      const valuesEnd = trimmed.indexOf(')', valuesStart);
+      const valuesSql = trimmed.slice(valuesStart, valuesEnd);
+      const valueParts = valuesSql.split(',').map(v => v.trim());
       const row: Record<string, unknown> = {};
-      cols.forEach((c, i) => (row[c] = params[i]));
-      const upsert = !!insertMatch[4];
+      let paramIndex = 0;
+      cols.forEach((c, i) => {
+        const expr = valueParts[i] || '';
+        if (expr === '?') row[c] = params[paramIndex++];
+        else if (/^\(SELECT value FROM __sync_sequences/i.test(expr)) row[c] = this.sequences.get(tableName) ?? 1;
+      });
+      const upsert = / ON CONFLICT\(id\) DO UPDATE SET /i.test(trimmed);
       if (upsert && row.id !== undefined) {
         const idx = t.rows.findIndex(r => r.id === row.id);
         if (idx >= 0) {
@@ -123,6 +150,17 @@ class MockSqliteClient implements TursoClient {
       }
       if (row.id === undefined) row.id = t.nextId++;
       t.rows.push(row);
+      return [];
+    }
+
+    // CREATE (UNIQUE )?INDEX IF NOT EXISTS ...
+    const indexMatch = /^CREATE (?:UNIQUE )?INDEX IF NOT EXISTS "([^"]+)" ON "([^"]+)" \(([\s\S]+)\)$/i.exec(trimmed);
+    if (indexMatch) {
+      return [];
+    }
+
+    // Transaction commands
+    if (trimmed === 'BEGIN' || trimmed === 'COMMIT' || trimmed === 'ROLLBACK') {
       return [];
     }
 
@@ -413,6 +451,22 @@ describe('TursoAdapter', () => {
       ).rejects.toThrow(/Invalid table name/i);
     });
 
+    it('supports relative base URLs while preserving the sync route prefix', async () => {
+      const httpAdapter = new TursoAdapter();
+      await httpAdapter.connect({ url: '/api/sync' });
+
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+        ok: true,
+        json: async () => []
+      } as Response);
+
+      await httpAdapter.pull({ table: 'tasks' });
+      const requested = new URL(String(fetchSpy.mock.calls[0][0]));
+      expect(requested.pathname).toBe('/api/sync/tasks');
+
+      fetchSpy.mockRestore();
+    });
+
     it('accepts valid table names in HTTP mode', async () => {
       const httpAdapter = new TursoAdapter();
       await httpAdapter.connect({ url: 'http://localhost:3000', endpointPattern: '/{table}' });
@@ -445,5 +499,68 @@ describe('TursoAdapter', () => {
       expect(byName('title').nullable).toBe(false);
       expect(byName('priority').type).toBe('integer');
     });
+  });
+});
+
+
+describe('tenant isolation and optimistic concurrency regressions', () => {
+  async function setupTasks(adapter: TursoAdapter): Promise<void> {
+    await adapter.ensureTable('tasks', [
+      { name: 'id', type: 'string', primaryKey: true, nullable: false },
+      { name: 'updatedAt', type: 'datetime', nullable: false },
+      { name: 'version', type: 'integer', nullable: false, default: 1 },
+      { name: 'deleted_at', type: 'datetime', nullable: true },
+      { name: 'owner_id', type: 'string', nullable: true, default: 'demo' },
+      { name: 'title', type: 'string', nullable: false }
+    ]);
+  }
+
+  it('rejects a high-version write when the existing row belongs to another tenant', async () => {
+    const client = new MockSqliteClient();
+    const adapter = new TursoAdapter();
+    await adapter.connect({ client });
+    await setupTasks(adapter);
+    client.tables.get('tasks')!.rows.push({
+      id: 'victim-1',
+      title: 'victim data',
+      updatedAt: '2024-01-01T00:00:00Z',
+      version: 1,
+      deleted_at: null,
+      owner_id: 'alice'
+    });
+
+    const result = await adapter.push([
+      { id: 'victim-1', title: 'attacker overwrite', _version: 999, owner_id: 'bob' } as any
+    ], { table: 'tasks' });
+
+    expect(result.pushed).toBe(0);
+    expect(result.conflicts).toBe(1);
+    expect(result.errors[0]!.error).toContain('tenant_conflict');
+    expect(client.tables.get('tasks')!.rows[0]!.title).toBe('victim data');
+    expect(client.tables.get('tasks')!.rows[0]!.owner_id).toBe('alice');
+  });
+
+  it('rejects replayed writes whose version is not ahead of the server version', async () => {
+    const client = new MockSqliteClient();
+    const adapter = new TursoAdapter();
+    await adapter.connect({ client });
+    await setupTasks(adapter);
+    client.tables.get('tasks')!.rows.push({
+      id: 'task-1',
+      title: 'server data',
+      updatedAt: '2024-01-01T00:00:00Z',
+      version: 2,
+      deleted_at: null,
+      owner_id: 'alice'
+    });
+
+    const result = await adapter.push([
+      { id: 'task-1', title: 'replay', _version: 2, owner_id: 'alice' } as any
+    ], { table: 'tasks' });
+
+    expect(result.pushed).toBe(0);
+    expect(result.conflicts).toBe(1);
+    expect(result.errors[0]!.error).toContain('version_conflict');
+    expect(client.tables.get('tasks')!.rows[0]!.title).toBe('server data');
   });
 });

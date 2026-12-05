@@ -49,6 +49,21 @@ describe('SQLiteAdapter (HTTP mode)', () => {
       ).rejects.toThrow(/Invalid table name/i);
     });
 
+    it('supports relative base URLs while preserving the sync route prefix', async () => {
+      const adapter = new SQLiteAdapter();
+      await adapter.connect({ url: '/api/sync' });
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+        ok: true,
+        json: async () => []
+      } as Response);
+
+      await adapter.pull({ table: 'tasks' });
+      const requested = new URL(String(fetchSpy.mock.calls[0][0]));
+      expect(requested.pathname).toBe('/api/sync/tasks');
+
+      fetchSpy.mockRestore();
+    });
+
     it('accepts valid alphanumeric and underscore table names', async () => {
       const adapter = await makeHttpAdapter();
       const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue({

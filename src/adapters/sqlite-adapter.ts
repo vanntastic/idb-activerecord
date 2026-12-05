@@ -9,7 +9,8 @@ import type {
   PushOptions,
   SyncResult,
   TableSchema,
-  ColumnDef
+  ColumnDef,
+  IndexDef
 } from '../sync-adapter.js';
 import { SyncStatus } from '../sync-adapter.js';
 
@@ -40,10 +41,16 @@ export interface SQLiteAdapterConfig extends AdapterConfig {
   endpointPattern?: string;
   /** Default owner_id when a record doesn't carry one (defaults to 'demo'). */
   defaultOwnerId?: string;
+  /** Custom request headers for HTTP mode */
+  headers?: Record<string, string>;
+  /** Async or sync function providing dynamic auth headers (e.g. Bearer token) for HTTP mode */
+  getAuthHeaders?: () => Promise<Record<string, string>> | Record<string, string>;
+  /** Request credentials for fetch in HTTP mode ('include', 'same-origin', 'omit') */
+  credentials?: RequestCredentials;
 }
 
 // SQL columns reserved for sync meta — excluded from user-column discovery.
-const META_COLS = new Set(['id', 'updatedAt', 'version', 'deleted_at', 'owner_id']);
+const META_COLS = new Set(['id', 'updatedAt', 'version', 'deleted_at', 'owner_id', 'sync_seq']);
 
 /**
  * SQLite (node:sqlite) sync adapter.
@@ -123,16 +130,62 @@ export class SQLiteAdapter extends BaseAdapter {
     }
   }
 
-  private async exec(sql: string, params: unknown[] = []): Promise<void> {
+  private async exec(sql: string, params: unknown[] = []): Promise<unknown> {
     if (!this.client) throw new Error('Client not connected');
     const stmt = this.client.prepare(sql);
-    stmt.run(...params);
+    return stmt.run(...params);
   }
 
   private async queryAll<R>(sql: string, params: unknown[] = []): Promise<R[]> {
     if (!this.client) throw new Error('Client not connected');
     const stmt = this.client.prepare(sql);
     return stmt.all(...params) as R[];
+  }
+
+
+  private async ensureSyncSequenceTable(): Promise<void> {
+    await this.exec(
+      'CREATE TABLE IF NOT EXISTS __sync_sequences (table_name TEXT PRIMARY KEY, value INTEGER NOT NULL)'
+    );
+  }
+
+  private async currentSyncSeq(table: string): Promise<number> {
+    await this.ensureSyncSequenceTable();
+    const rows = await this.queryAll<{ value: number }>(
+      'SELECT value FROM __sync_sequences WHERE table_name = ?',
+      [table]
+    );
+    return Number(rows[0]?.value ?? 0);
+  }
+
+  private async advanceSyncSeq(table: string): Promise<void> {
+    await this.exec(
+      `INSERT INTO __sync_sequences (table_name, value) VALUES (?, 1)
+       ON CONFLICT(table_name) DO UPDATE SET value = value + 1`,
+      [table]
+    );
+  }
+
+  private syncSeqExpression(table: string): string {
+    const literal = table.replace(/'/g, "''");
+    return `(SELECT value FROM __sync_sequences WHERE table_name = '${literal}')`;
+  }
+
+  private resolveHttpUrl(endpoint: string): URL {
+    const rawBase = this.httpUrl!;
+    let base: URL;
+    if (/^[a-z][a-z0-9+.-]*:/i.test(rawBase)) {
+      base = new URL(rawBase);
+    } else if (typeof window !== 'undefined' && window.location?.origin) {
+      base = new URL(rawBase, window.location.origin);
+    } else {
+      throw new Error('Relative sync URLs require a browser location; use an absolute URL in non-browser environments.');
+    }
+    if (!base.pathname.endsWith('/')) {
+      base.pathname = `${base.pathname}/`;
+    }
+    const relativeEndpoint = endpoint.startsWith('/') ? endpoint.slice(1) : endpoint;
+    return new URL(relativeEndpoint, base);
   }
 
   private buildUrl(table: string, queryParams: Record<string, string> = {}): string {
@@ -150,37 +203,46 @@ export class SQLiteAdapter extends BaseAdapter {
       }
       endpoint = this.httpEndpointPattern!.replace('{table}', encodeURIComponent(normalizedTable));
     }
-    const url = new URL(endpoint, this.httpUrl!);
+    const url = this.resolveHttpUrl(endpoint);
     for (const [key, value] of Object.entries(queryParams)) {
       url.searchParams.set(key, value);
     }
     return url.toString();
   }
 
-  private async httpGet<T>(url: string): Promise<T> {
+  private async getHttpHeaders(extraHeaders?: Record<string, string>): Promise<Record<string, string>> {
+    const authHeaders = this.config.getAuthHeaders
+      ? await this.config.getAuthHeaders()
+      : {};
+    return {
+      'Content-Type': 'application/json',
+      ...(this.config.authToken ? { 'Authorization': this.config.authToken } : {}),
+      ...(this.config.apiKey ? { 'X-API-Key': this.config.apiKey } : {}),
+      ...this.config.headers,
+      ...authHeaders,
+      ...extraHeaders
+    };
+  }
+
+  private async httpGet<T>(url: string): Promise<{ data: T; headers?: Headers }> {
+    const headers = await this.getHttpHeaders();
     const response = await fetch(url, {
-      headers: {
-        'Content-Type': 'application/json',
-        ...(this.config.authToken ? { 'Authorization': this.config.authToken } : {}),
-        ...(this.config.apiKey ? { 'X-API-Key': this.config.apiKey } : {}),
-        ...this.config.headers
-      }
+      headers,
+      credentials: this.config.credentials
     });
     if (!response.ok) {
       throw new Error(`HTTP ${response.status}: ${response.statusText}`);
     }
-    return response.json() as T;
+    const data = await response.json();
+    return { data: data as T, headers: response.headers };
   }
 
   private async httpPost<T>(url: string, body: unknown): Promise<T> {
+    const headers = await this.getHttpHeaders();
     const response = await fetch(url, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(this.config.authToken ? { 'Authorization': this.config.authToken } : {}),
-        ...(this.config.apiKey ? { 'X-API-Key': this.config.apiKey } : {}),
-        ...this.config.headers
-      },
+      headers,
+      credentials: this.config.credentials,
       body: JSON.stringify(body)
     });
     if (!response.ok) {
@@ -192,37 +254,82 @@ export class SQLiteAdapter extends BaseAdapter {
   
   /**
    * Create the table if missing, or ALTER TABLE ADD COLUMN for any newly
-   * declared columns. SQLite's ALTER TABLE is limited (no drop/rename),
-   * so existing columns are never modified.
+   * declared columns. Also provisions declared indexes.
    */
-  async ensureTable(table: string, columns: ColumnDef[] = []): Promise<void> {
+  async ensureTable(
+    tableOrSchema: string | TableSchema,
+    columns: ColumnDef[] = [],
+    indexes: IndexDef[] = []
+  ): Promise<void> {
     this.requireConnected();
-    if (columns.length === 0) return;
+
+    let table: string;
+    let cols: ColumnDef[];
+    let idxs: IndexDef[];
+
+    if (typeof tableOrSchema === 'object' && tableOrSchema !== null) {
+      table = tableOrSchema.name;
+      cols = tableOrSchema.columns ?? [];
+      idxs = tableOrSchema.indexes ?? [];
+    } else {
+      table = tableOrSchema;
+      cols = columns ?? [];
+      idxs = indexes ?? [];
+    }
+
+    if (cols.length === 0 && idxs.length === 0) return;
 
     if (this.useHttp) {
-      await this.httpPost(this.buildUrl('/schema'), { table, columns });
+      await this.httpPost(this.buildUrl('/schema'), { table, columns: cols, indexes: idxs });
       return;
     }
 
+    const safeTable = this.identifier(table);
     const existing = await this.queryAll<{ name: string }>(
       `SELECT name FROM sqlite_master WHERE type='table' AND name = ?`,
       [table]
     );
 
-    if (existing.length === 0) {
-      const colDefs = columns.map(c => this.columnSql(c)).join(',\n  ');
-      await this.exec(`CREATE TABLE ${this.identifier(table)} (\n  ${colDefs}\n)`);
-      return;
+    if (existing.length === 0 && cols.length > 0) {
+      const colDefs = cols.map(c => this.columnSql(c)).join(',\n  ');
+      await this.exec(`CREATE TABLE ${safeTable} (\n  ${colDefs}\n)`);
+    } else if (cols.length > 0) {
+      const info = await this.queryAll<{ name: string }>(
+        `PRAGMA table_info(${safeTable})`
+      );
+      const have = new Set(info.map(r => r.name));
+      for (const col of cols) {
+        if (!have.has(col.name)) {
+          await this.exec(
+            `ALTER TABLE ${safeTable} ADD COLUMN ${this.columnSql(col)}`
+          );
+          if (col.name === 'sync_seq') {
+            await this.exec(`UPDATE ${safeTable} SET sync_seq = 0 WHERE sync_seq IS NULL`);
+          }
+        }
+      }
     }
 
-    const info = await this.queryAll<{ name: string }>(
-      `PRAGMA table_info(${this.identifier(table)})`
-    );
-    const have = new Set(info.map(r => r.name));
-    for (const col of columns) {
-      if (!have.has(col.name)) {
+    // Provision declared indexes
+    if (idxs && idxs.length > 0) {
+      for (const idx of idxs) {
+        const indexCols = idx.columns;
+        for (const c of indexCols) {
+          if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(c)) {
+            throw new Error(`Invalid index column identifier: ${c}`);
+          }
+        }
+        if (idx.name && !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(idx.name)) {
+          throw new Error(`Invalid index name: ${idx.name}`);
+        }
+        const indexName = idx.name || `idx_${table}_${indexCols.join('_')}`;
+        if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(indexName)) {
+          throw new Error(`Invalid index name: ${indexName}`);
+        }
+        const unique = idx.unique ? 'UNIQUE ' : '';
+        const colList = indexCols.map(c => this.identifier(c)).join(', ');
         await this.exec(
-          `ALTER TABLE ${this.identifier(table)} ADD COLUMN ${this.columnSql(col)}`
+          `CREATE ${unique}INDEX IF NOT EXISTS ${this.identifier(indexName)} ON ${safeTable} (${colList})`
         );
       }
     }
@@ -235,7 +342,9 @@ export class SQLiteAdapter extends BaseAdapter {
     try {
       if (this.useHttp) {
         const queryParams: Record<string, string> = {};
-        if (query.since) queryParams.since = query.since.toISOString();
+        if (query.cursor) queryParams.cursor = query.cursor;
+        else if (query.sinceSeq !== undefined) queryParams.since_seq = String(query.sinceSeq);
+        else if (query.since) queryParams.since = query.since.toISOString();
         if (query.where) {
           for (const [k, v] of Object.entries(query.where)) {
             queryParams[k] = String(v);
@@ -245,17 +354,58 @@ export class SQLiteAdapter extends BaseAdapter {
         if (query.limit) queryParams.limit = String(query.limit);
         if (query.offset) queryParams.offset = String(query.offset);
 
-        const rows = await this.httpGet<Record<string, unknown>[]>(
+        const { data: body, headers } = await this.httpGet<any>(
           this.buildUrl(query.table, queryParams)
         );
+        const rawRows: any[] = Array.isArray(body) ? body : (body && body.records ? body.records : []);
+        const serverTime = headers?.get?.('x-server-time') || (body && body.serverTime) || undefined;
+        const cursor = headers?.get?.('x-cursor') || (body && body.cursor) || undefined;
+        const hasMore = body && typeof body.hasMore === 'boolean' ? body.hasMore : (rawRows.length >= (query.limit ?? 1000));
+
+        const rows = rawRows as T[];
+        Object.defineProperties(rows, {
+          serverTime: { value: serverTime, writable: true, configurable: true, enumerable: false },
+          serverSeq: { value: Number(headers?.get?.('x-sync-seq') || (body && body.serverSeq) || 0), writable: true, configurable: true, enumerable: false },
+          cursor: { value: cursor, writable: true, configurable: true, enumerable: false },
+          hasMore: { value: hasMore, writable: true, configurable: true, enumerable: false }
+        });
         this.updateState({ lastPullAt: new Date(), status: SyncStatus.IDLE });
-        return rows as T[];
+        return rows;
       }
 
+      const info = await this.queryAll<{ name: string; type: string }>(
+        `PRAGMA table_info(${this.identifier(query.table)})`
+      );
+      const hasSyncSeq = info.some(c => c.name === 'sync_seq');
+      const serverSeq = hasSyncSeq ? await this.currentSyncSeq(query.table) : 0;
+      const seqColumn = 'COALESCE(sync_seq, 0)';
       const conditions: string[] = [];
       const params: unknown[] = [];
 
-      if (query.since) {
+      if (query.cursor) {
+        let raw = query.cursor;
+        try {
+          raw = typeof atob === 'function' ? atob(query.cursor) : Buffer.from(query.cursor, 'base64').toString('utf-8');
+        } catch {}
+        const idx = raw.indexOf('__');
+        if (idx >= 0) {
+          const cursorValue = raw.slice(0, idx);
+          const cursorId = raw.slice(idx + 2);
+          if (hasSyncSeq) {
+            const cursorSeq = Number(cursorValue);
+            if (Number.isFinite(cursorSeq)) {
+              conditions.push(`(${seqColumn} > ? OR (${seqColumn} = ? AND id > ?))`);
+              params.push(cursorSeq, cursorSeq, cursorId);
+            }
+          } else {
+            conditions.push(`(updatedAt > ? OR (updatedAt = ? AND id > ?))`);
+            params.push(cursorValue, cursorValue, cursorId);
+          }
+        }
+      } else if (hasSyncSeq && query.sinceSeq !== undefined) {
+        conditions.push(`${seqColumn} ${query.sinceSeq <= 0 ? '>=' : '>'} ?`);
+        params.push(query.sinceSeq);
+      } else if (query.since) {
         conditions.push('updatedAt > ?');
         params.push(query.since.toISOString());
       }
@@ -269,20 +419,56 @@ export class SQLiteAdapter extends BaseAdapter {
         conditions.push('deleted_at IS NULL');
       }
 
+      const orderColumn = hasSyncSeq ? seqColumn : 'updatedAt';
       let sql = `SELECT * FROM ${this.identifier(query.table)}`;
       if (conditions.length > 0) sql += ` WHERE ${conditions.join(' AND ')}`;
-      sql += ` ORDER BY id ASC`;
+      sql += ` ORDER BY ${orderColumn} ASC, id ASC`;
       if (query.limit) sql += ` LIMIT ${Number(query.limit)}`;
       if (query.offset) sql += ` OFFSET ${Number(query.offset)}`;
 
       const rows = await this.queryAll<Record<string, unknown>>(sql, params);
+      const jsonCols = new Set(info.filter(c => (c.type || '').toUpperCase() === 'JSON').map(c => c.name));
+      const boolCols = new Set(info.filter(c => (c.type || '').toUpperCase() === 'BOOLEAN').map(c => c.name));
 
-      // Map SQL columns -> SyncEngine wire format (_version, _deletedAt).
-      const mapped = rows.map(row => ({
-        ...row,
-        _version: row.version,
-        _deletedAt: (row.deleted_at ?? null) as string | null
-      })) as unknown as T[];
+      // Map SQL columns -> SyncEngine wire format (_version, _deletedAt) & deserialize JSON/BOOLEAN
+      const mapped = rows.map(row => {
+        const item: Record<string, unknown> = {
+          ...row,
+          _version: row.version,
+          _deletedAt: (row.deleted_at ?? null) as string | null
+        };
+        for (const col of jsonCols) {
+          if (item[col] !== null && typeof item[col] === 'string') {
+            try {
+              item[col] = JSON.parse(item[col] as string);
+            } catch {
+              // preserve plain string if parse fails
+            }
+          }
+        }
+        for (const col of boolCols) {
+          if (item[col] !== null && item[col] !== undefined) {
+            item[col] = Boolean(item[col]);
+          }
+        }
+        return item;
+      }) as unknown as T[];
+
+      const hasMore = query.limit !== undefined && rows.length >= query.limit;
+      let nextCursor: string | undefined = undefined;
+      if (hasMore && rows.length > 0) {
+        const lastRow = rows[rows.length - 1];
+        const cursorHead = hasSyncSeq ? String(lastRow.sync_seq ?? 0) : String(lastRow.updatedAt || '');
+        const raw = `${cursorHead}__${lastRow.id || ''}`;
+        nextCursor = typeof btoa === 'function' ? btoa(raw) : Buffer.from(raw).toString('base64');
+      }
+
+      Object.defineProperties(mapped, {
+        serverTime: { value: new Date().toISOString(), writable: true, configurable: true, enumerable: false },
+        serverSeq: { value: serverSeq, writable: true, configurable: true, enumerable: false },
+        cursor: { value: nextCursor, writable: true, configurable: true, enumerable: false },
+        hasMore: { value: hasMore, writable: true, configurable: true, enumerable: false }
+      });
 
       this.updateState({ lastPullAt: new Date(), status: SyncStatus.IDLE });
       return mapped;
@@ -312,14 +498,19 @@ export class SQLiteAdapter extends BaseAdapter {
       if (!table) throw new Error('Cannot push records without tableName');
 
       if (this.useHttp) {
-        const response = await this.httpPost<{ pushed: number; rejected: { id: unknown; reason: string }[] }>(
+        const response = await this.httpPost<{
+          pushed: number;
+          rejected?: { id: unknown; reason: string }[];
+          errors?: { id: unknown; error: string }[];
+        }>(
           this.buildUrl(table),
           records
         );
         result.pushed = response.pushed;
-        result.errors = response.rejected.map(r => ({
-          record: records.find(rec => (rec as unknown as Record<string, unknown>).id === r.id),
-          error: r.reason
+        const remoteErrors = response.rejected?.map(r => ({ id: r.id, error: r.reason })) ?? response.errors ?? [];
+        result.errors = remoteErrors.map(r => ({
+          record: records.find(rec => String((rec as unknown as Record<string, unknown>).id) === String(r.id)),
+          error: r.error
         }));
         this.updateState({
           lastPushAt: new Date(),
@@ -338,25 +529,34 @@ export class SQLiteAdapter extends BaseAdapter {
         `PRAGMA table_info(${this.identifier(table)})`
       );
       const userCols = info.map(r => r.name).filter(c => !META_COLS.has(c));
+      const hasSyncSeqColumn = info.some(r => r.name === 'sync_seq');
+
+      const statementsToExecute: Array<{ sql: string; args: unknown[]; record: T }> = [];
 
       for (const record of records) {
-        try {
-          const data = record as unknown as Record<string, unknown>;
-          const incomingVersion = (data._version as number) || 1;
-          const deletedAt = (data._deletedAt as string | null) ?? null;
-          const ownerId = (data.owner_id as string) || defaultOwnerId;
-          const updatedAt = (data.updatedAt as string) || now;
+        const data = record as unknown as Record<string, unknown>;
+        const incomingVersion = (data._version as number) || 1;
+        const deletedAt = (data._deletedAt as string | null) ?? null;
+        const ownerId = (data.owner_id as string) || defaultOwnerId;
+        const updatedAt = (data.updatedAt as string) || now;
 
-          // Optimistic concurrency: reject if server version is newer.
-          if (data.id !== undefined && data.id !== null) {
-            const existing = await this.queryAll<{ version: number }>(
-              `SELECT version FROM ${this.identifier(table)} WHERE id = ?`,
-              [data.id]
-            );
-            if (
-              existing.length > 0 &&
-              (existing[0]!.version as number) > incomingVersion
-            ) {
+        // Optimistic concurrency: reject if server version is newer.
+        if (data.id !== undefined && data.id !== null) {
+          const existing = await this.queryAll<{ version: number; owner_id?: string | null }>(
+            `SELECT version, owner_id FROM ${this.identifier(table)} WHERE id = ?`,
+            [data.id]
+          );
+          if (existing.length > 0) {
+            const existingOwner = existing[0]!.owner_id ?? defaultOwnerId;
+            if (existingOwner !== ownerId) {
+              result.conflicts += 1;
+              result.errors.push({
+                record,
+                error: 'tenant_conflict: record belongs to a different owner'
+              });
+              continue;
+            }
+            if ((existing[0]!.version as number) >= incomingVersion) {
               result.conflicts += 1;
               result.errors.push({
                 record,
@@ -365,53 +565,97 @@ export class SQLiteAdapter extends BaseAdapter {
               continue;
             }
           }
+        }
 
-          const userVals = userCols.map(c => this.toSqlValue(data[c]));
-          const allCols = [
-            ...userCols,
-            'updatedAt',
-            'version',
-            'deleted_at',
-            'owner_id'
-          ];
-          const allVals = [
-            ...userVals,
-            updatedAt,
-            incomingVersion,
-            deletedAt,
-            ownerId
-          ];
+        const userVals = userCols.map(c => this.toSqlValue(data[c]));
+        const allCols = [
+          ...userCols,
+          'updatedAt',
+          'version',
+          'deleted_at',
+          'owner_id',
+          ...(hasSyncSeqColumn ? ['sync_seq'] : [])
+        ];
+        const allVals = [
+          ...userVals,
+          updatedAt,
+          incomingVersion,
+          deletedAt,
+          ownerId
+        ];
 
-          if (data.id !== undefined && data.id !== null) {
-            const cols = ['id', ...allCols];
-            const vals = [data.id, ...allVals];
-            const placeholders = cols.map(() => '?').join(', ');
-            const setClauses = allCols
-              .map(c => `${this.identifier(c)} = excluded.${this.identifier(c)}`)
-              .join(', ');
-            await this.exec(
-              `INSERT INTO ${this.identifier(table)} (${cols
-                .map(c => this.identifier(c))
-                .join(', ')}) VALUES (${placeholders}) ` +
-              `ON CONFLICT(id) DO UPDATE SET ${setClauses}`,
-              vals
-            );
-          } else {
-            const placeholders = allCols.map(() => '?').join(', ');
-            await this.exec(
-              `INSERT INTO ${this.identifier(table)} (${allCols
-                .map(c => this.identifier(c))
-                .join(', ')}) VALUES (${placeholders})`,
-              allVals
-            );
-          }
-
-          result.pushed += 1;
-        } catch (err) {
-          result.errors.push({
-            record,
-            error: err instanceof Error ? err.message : String(err)
+        if (data.id !== undefined && data.id !== null) {
+          const cols = ['id', ...allCols];
+          const vals = [data.id, ...allVals];
+          const placeholders = cols
+            .map(c => c === 'sync_seq' ? this.syncSeqExpression(table) : '?')
+            .join(', ');
+          const setClauses = allCols
+            .map(c => `${this.identifier(c)} = excluded.${this.identifier(c)}`)
+            .join(', ');
+          statementsToExecute.push({
+            sql: `INSERT INTO ${this.identifier(table)} (${cols
+              .map(c => this.identifier(c))
+              .join(', ')}) VALUES (${placeholders}) ` +
+              `ON CONFLICT(id) DO UPDATE SET ${setClauses} ` +
+              `WHERE COALESCE(owner_id, ?) = excluded.owner_id AND version < excluded.version`,
+            args: [...vals, defaultOwnerId],
+            record
           });
+        } else {
+          const placeholders = allCols
+            .map(c => c === 'sync_seq' ? this.syncSeqExpression(table) : '?')
+            .join(', ');
+          statementsToExecute.push({
+            sql: `INSERT INTO ${this.identifier(table)} (${allCols
+              .map(c => this.identifier(c))
+              .join(', ')}) VALUES (${placeholders})`,
+            args: allVals,
+            record
+          });
+        }
+      }
+
+      if (statementsToExecute.length > 0) {
+        const writeOutcomes: unknown[] = [];
+        await this.ensureSyncSequenceTable();
+        await this.exec('BEGIN');
+        try {
+          await this.advanceSyncSeq(table);
+          for (const stmt of statementsToExecute) {
+            writeOutcomes.push(await this.exec(stmt.sql, stmt.args));
+          }
+          await this.exec('COMMIT');
+        } catch (err) {
+          try {
+            await this.exec('ROLLBACK');
+          } catch {
+            // ignore
+          }
+          throw err;
+        }
+
+        if (writeOutcomes.length === statementsToExecute.length) {
+          for (let i = 0; i < statementsToExecute.length; i++) {
+            const outcome = writeOutcomes[i] as { changes?: unknown; rowsAffected?: unknown } | undefined;
+            const rawAffected = typeof outcome?.changes === 'number' || typeof outcome?.changes === 'bigint'
+              ? outcome.changes
+              : outcome?.rowsAffected;
+            const affected = typeof rawAffected === 'number' || typeof rawAffected === 'bigint'
+              ? Number(rawAffected)
+              : undefined;
+            if (affected === undefined || affected > 0) {
+              result.pushed += 1;
+            } else {
+              result.conflicts += 1;
+              result.errors.push({
+                record: statementsToExecute[i]!.record,
+                error: 'write_conflict: server owner or version changed concurrently'
+              });
+            }
+          }
+        } else {
+          result.pushed = statementsToExecute.length;
         }
       }
 
@@ -431,7 +675,8 @@ export class SQLiteAdapter extends BaseAdapter {
     this.requireConnected();
 
     if (this.useHttp) {
-      return await this.httpGet<TableSchema>(this.buildUrl(`/schema/${table}`));
+      const res = await this.httpGet<TableSchema>(this.buildUrl(`/schema/${table}`));
+      return res.data;
     }
 
     const rows = await this.queryAll<{
@@ -490,18 +735,43 @@ export class SQLiteAdapter extends BaseAdapter {
   }
 
   private toSqlType(type?: string): string {
-    if (type === 'integer' || type === 'boolean') return 'INTEGER';
-    return 'TEXT';
+    switch ((type ?? 'string').toLowerCase()) {
+      case 'integer':
+        return 'INTEGER';
+      case 'boolean':
+        return 'BOOLEAN';
+      case 'real':
+      case 'float':
+      case 'number':
+        return 'REAL';
+      case 'json':
+      case 'array':
+      case 'object':
+        return 'JSON';
+      case 'datetime':
+      case 'string':
+      case 'text':
+      default:
+        return 'TEXT';
+    }
   }
 
-  private fromSqliteType(type?: string): 'string' | 'integer' | 'boolean' {
-    if (type === 'INTEGER') return 'integer';
+  private fromSqliteType(type?: string): string {
+    const u = (type ?? '').toUpperCase();
+    if (u === 'INTEGER') return 'integer';
+    if (u === 'REAL' || u === 'NUMERIC') return 'real';
+    if (u === 'BOOLEAN') return 'boolean';
+    if (u === 'JSON') return 'json';
     return 'string';
   }
 
   private toSqlValue(val: unknown): unknown {
     if (val === null || val === undefined) return null;
     if (typeof val === 'boolean') return val ? 1 : 0;
+    if (val instanceof Date) return val.toISOString();
+    if (Array.isArray(val) || (typeof val === 'object' && val !== null)) {
+      return JSON.stringify(val);
+    }
     return val;
   }
 }
