@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.2.1](https://github.com/vanntastic/idb-activerecord/compare/v2.2.0...v2.2.1) (2026-12-06)
+
+
+### Bug Fixes
+
+* align ERD model scaffolding with runtime schema shapes ([#36](https://github.com/vanntastic/idb-activerecord/issues/36)) ([cdbbb5b](https://github.com/vanntastic/idb-activerecord/commit/cdbbb5b7652ee60f153568e3b3bb24be8e21698d))
+
 ## [2.2.0](https://github.com/vanntastic/idb-activerecord/compare/v2.1.0...v2.2.0) (2026-12-05)
 
 
