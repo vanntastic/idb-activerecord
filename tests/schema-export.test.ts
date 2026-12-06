@@ -72,8 +72,9 @@ describe('SQLite / Turso DDL Exporter (src/schema-export.ts)', () => {
         metadata: { type: 'json' }
       };
       static indexes = [
-        { name: 'idx_tasks_completed', columns: ['completed'] },
-        { name: 'idx_tasks_prio', columns: ['priority'], unique: true }
+        { name: 'idx_tasks_completed', keyPath: 'completed' },
+        { name: 'idx_tasks_prio', keyPath: 'priority', unique: true },
+        { name: 'idx_tasks_priority_completed', keyPath: ['priority', 'completed'] }
       ];
     }
 
@@ -85,7 +86,7 @@ describe('SQLite / Turso DDL Exporter (src/schema-export.ts)', () => {
         email: { type: 'string' }
       };
       static indexes = [
-        { columns: ['email'], unique: true }
+        { keyPath: 'email', unique: true }
       ];
     }
 
@@ -101,6 +102,23 @@ describe('SQLite / Turso DDL Exporter (src/schema-export.ts)', () => {
       // Indexes
       expect(sql).toContain('CREATE INDEX IF NOT EXISTS "idx_tasks_completed" ON "tasks" ("completed");');
       expect(sql).toContain('CREATE UNIQUE INDEX IF NOT EXISTS "idx_tasks_prio" ON "tasks" ("priority");');
+      expect(sql).toContain('CREATE INDEX IF NOT EXISTS "idx_tasks_priority_completed" ON "tasks" ("priority", "completed");');
+    });
+
+    it('normalizes legacy array-shaped model columns before exporting SQL', () => {
+      class LegacyGeneratedModel extends ActiveRecord {
+        static tableName = 'legacy_tasks';
+        static columns = [
+          { name: 'title', type: 'string', nullable: false },
+          { name: 'done', type: 'boolean', default: false }
+        ] as any;
+      }
+
+      const sql = exportSchemaToSQL([LegacyGeneratedModel]);
+      expect(sql).toContain('"title" TEXT NOT NULL');
+      expect(sql).toContain('"done" BOOLEAN DEFAULT 0');
+      expect(sql).not.toContain('"0" TEXT');
+      expect(sql).not.toContain('"1" TEXT');
     });
 
     it('generates sync metadata columns when model has enableSync or syncColumns option is passed', () => {

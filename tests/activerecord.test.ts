@@ -232,6 +232,22 @@ describe('ActiveRecord', () => {
       expect(cols.find(c => c.name === 'uuid')!.primaryKey).toBe(true);
       expect(cols.find(c => c.name === 'seq')!.autoIncrement).toBe(true);
     });
+
+    it('normalizes legacy array-shaped column declarations without numeric keys', () => {
+      class LegacyGenerated extends ActiveRecord<any> {
+        static tableName = 'legacy_generated';
+        static columns = [
+          { name: 'title', type: 'string', nullable: false },
+          { name: 'priority', type: 'integer', default: 0 }
+        ] as any;
+      }
+
+      const cols = LegacyGenerated.getColumnDefs()!;
+      expect(cols.map(c => c.name)).toEqual(['title', 'priority']);
+      expect(cols.find(c => c.name === 'title')!.nullable).toBe(false);
+      expect(cols.find(c => c.name === 'priority')!.default).toBe(0);
+      expect(cols.some(c => c.name === '0')).toBe(false);
+    });
   });
 
   describe('change listener (auto-sync hook)', () => {

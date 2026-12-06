@@ -62,6 +62,8 @@ export class Task extends ActiveRecord<Task> {
 }
 ```
 
+For composite indexes, use an array `keyPath`, such as `{ name: 'idx_tasks_user_created', keyPath: ['userId', 'createdAt'] }`.
+
 ## Reactive UI with React (`useLiveQuery`)
 
 Use `useLiveQuery` to automatically re-render React components whenever records are created, updated, soft-deleted, or synced from the remote server:

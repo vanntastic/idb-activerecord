@@ -10,7 +10,8 @@ import {
   exportToSQL,
   parseMermaid,
   generateModels,
-  writeModelsToDisk
+  writeModelsToDisk,
+  type ERDDocument
 } from '../src/erd.js';
 
 describe('Bidirectional ERD Tooling (src/erd.ts -> idb-activerecord/erd)', () => {
@@ -37,7 +38,7 @@ describe('Bidirectional ERD Tooling (src/erd.ts -> idb-activerecord/erd)', () =>
         authorId: { type: 'string' }
       };
       static indexes = [
-        { name: 'idx_posts_author', columns: ['authorId'] }
+        { name: 'idx_posts_author', keyPath: 'authorId' }
       ];
       static belongsTo = {
         author: 'users'
@@ -51,7 +52,7 @@ describe('Bidirectional ERD Tooling (src/erd.ts -> idb-activerecord/erd)', () =>
         email: { type: 'string' }
       };
       static indexes = [
-        { name: 'idx_users_email', columns: ['email'], unique: true }
+        { name: 'idx_users_email', keyPath: 'email', unique: true }
       ];
       static hasMany = {
         posts: Post
@@ -70,6 +71,9 @@ describe('Bidirectional ERD Tooling (src/erd.ts -> idb-activerecord/erd)', () =>
       expect(userEnt.className).toBe('User');
       expect(userEnt.columns.some(c => c.name === 'id' && c.primaryKey)).toBe(true);
       expect(userEnt.columns.some(c => c.name === 'email' && c.unique)).toBe(true);
+      expect(userEnt.indexes).toEqual([
+        { name: 'idx_users_email', columns: ['email'], unique: true }
+      ]);
 
       const postEnt = erd.entities.find(e => e.name === 'posts')!;
       expect(postEnt).toBeDefined();
@@ -219,6 +223,10 @@ erDiagram
       expect(userSource).toContain("static tableName = 'users';");
       expect(userSource).toContain('static enableSync = true;');
       expect(userSource).toContain("posts: 'posts'");
+      expect(userSource).toContain('static columns = {');
+      expect(userSource).not.toContain('static columns = [');
+      expect(userSource).toContain("email: { type: 'string' },");
+      expect(userSource).toContain("{ name: 'idx_users_email', keyPath: 'email', unique: true },");
       expect(userSource).toContain('declare id: string;');
       expect(userSource).toContain('declare email?: string;');
 
@@ -237,6 +245,122 @@ erDiagram
       expect(userJs).not.toContain('export interface');
       expect(userJs).not.toContain('declare id');
     });
+
+    it('generateModels emits canonical columns objects and keyPath indexes', () => {
+      const erd: ERDDocument = {
+        entities: [
+          {
+            name: 'memberships',
+            className: 'Membership',
+            columns: [
+              { name: 'id', type: 'string', primaryKey: true, nullable: false },
+              { name: 'email', type: 'string' },
+              { name: 'priority', type: 'integer', default: 0 },
+              { name: 'userId', type: 'string' },
+              { name: 'organizationId', type: 'string' }
+            ],
+            indexes: [
+              { name: 'idx_memberships_email', columns: ['email'], unique: true },
+              { name: 'idx_memberships_user_org', columns: ['userId', 'organizationId'] }
+            ]
+          }
+        ],
+        relationships: []
+      };
+
+      const source = generateModels(erd, { language: 'typescript' }).get('membership.ts')!;
+      expect(source).toContain('static columns = {');
+      expect(source).not.toContain('static columns = [');
+      expect(source).toContain("id: { type: 'string', primaryKey: true, nullable: false },");
+      expect(source).toContain("email: { type: 'string' },");
+      expect(source).toContain("priority: { type: 'integer', default: 0 },");
+      expect(source).toContain("{ name: 'idx_memberships_email', keyPath: 'email', unique: true },");
+      expect(source).toContain("{ name: 'idx_memberships_user_org', keyPath: ['userId', 'organizationId'] },");
+    });
+
+    it('does not emit duplicate index names when a unique column reuses an explicit conventional name', () => {
+      const erd: ERDDocument = {
+        entities: [
+          {
+            name: 'users',
+            columns: [
+              { name: 'id', type: 'string', primaryKey: true, nullable: false },
+              { name: 'email', type: 'string', unique: true }
+            ],
+            indexes: [
+              { name: 'idx_users_email', columns: ['email'] }
+            ]
+          }
+        ],
+        relationships: []
+      };
+
+      const source = generateModels(erd, { language: 'typescript' }).get('user.ts')!;
+      expect(source.match(/name: 'idx_users_email'/g)).toHaveLength(1);
+      expect(source).toContain("{ name: 'idx_users_email', keyPath: 'email', unique: true },");
+    });
+
+    it('throws when the conventional synthesized name is taken by different columns', () => {
+      const erd: ERDDocument = {
+        entities: [
+          {
+            name: 'users',
+            columns: [
+              { name: 'id', type: 'string', primaryKey: true, nullable: false },
+              { name: 'email', type: 'string', unique: true },
+              { name: 'login', type: 'string' }
+            ],
+            indexes: [
+              { name: 'idx_users_email', columns: ['login'] }
+            ]
+          }
+        ],
+        relationships: []
+      };
+
+      expect(() => generateModels(erd, { language: 'typescript' }))
+        .toThrow(/Cannot synthesize unique index for table "users" column "email".*idx_users_email.*login/s);
+    });
+
+    it('does not synthesize a redundant unique index when the column is already uniquely indexed', () => {
+      const erd: ERDDocument = {
+        entities: [
+          {
+            name: 'users',
+            columns: [
+              { name: 'id', type: 'string', primaryKey: true, nullable: false },
+              { name: 'email', type: 'string', unique: true }
+            ],
+            indexes: [
+              { name: 'users_email_unique', columns: ['email'], unique: true }
+            ]
+          }
+        ],
+        relationships: []
+      };
+
+      const source = generateModels(erd, { language: 'typescript' }).get('user.ts')!;
+      expect(source).not.toContain('idx_users_email');
+      expect(source).toContain("{ name: 'users_email_unique', keyPath: 'email', unique: true },");
+    });
+
+    it('generated model shape round-trips through getColumnDefs', () => {
+      class GeneratedUserShape extends ActiveRecord {
+        static tableName = 'users';
+        static columns = {
+          id: { type: 'string', primaryKey: true, nullable: false },
+          name: { type: 'string' },
+          email: { type: 'string' },
+          createdAt: { type: 'datetime' }
+        };
+      }
+
+      const cols = GeneratedUserShape.getColumnDefs()!;
+      expect(cols.map(c => c.name)).toEqual(['id', 'name', 'email', 'createdAt']);
+      expect(cols.find(c => c.name === 'id')?.type).toBe('string');
+      expect(cols.find(c => c.name === 'email')?.type).toBe('string');
+      expect(cols.some(c => c.name === '0')).toBe(false);
+    });
   });
 
   describe('Full Round-Trip: Models -> ERD -> Mermaid -> parseMermaid -> generateModels', () => {
@@ -248,7 +372,7 @@ erDiagram
           pseudonym: { type: 'string' }
         };
         static indexes = [
-          { name: 'idx_authors_pseudonym', columns: ['pseudonym'], unique: true }
+          { name: 'idx_authors_pseudonym', keyPath: 'pseudonym', unique: true }
         ];
         static hasMany = {
           articles: 'articles'

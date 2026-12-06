@@ -4,6 +4,7 @@
 import { QueryBuilder } from './query-builder.js';
 import { ValidationRule } from './types.js';
 import { StorageAdapter } from './storage-adapter.js';
+import { normalizeColumnDeclarations, normalizeModelIndexes } from './model-schema.js';
 
 export function singularize(word: string): string {
   if (!word || typeof word !== 'string') return word;
@@ -153,14 +154,7 @@ export class ActiveRecord<_T = any> {
     autoIncrement?: boolean;
   }> | null {
     if (!this.columns) return null;
-    return Object.entries(this.columns).map(([name, def]) => ({
-      name,
-      type: def.type ?? 'string',
-      nullable: def.nullable ?? true,
-      ...(def.default !== undefined ? { default: def.default } : {}),
-      ...(def.primaryKey ? { primaryKey: true } : {}),
-      ...(def.autoIncrement ? { autoIncrement: true } : {})
-    }));
+    return normalizeColumnDeclarations(this.columns);
   }
 
   errors: string[] = [];
@@ -1019,17 +1013,19 @@ export class ActiveRecord<_T = any> {
     lines.push(`  Timestamps: ${this.isTimestampsEnabled ? 'yes' : 'no'}`);
     lines.push(`  Versioning: ${this.isVersioningEnabled ? 'yes' : 'no'}`);
 
-    if (this.columns) {
+    const columnDefs = this.getColumnDefs();
+    if (columnDefs) {
       lines.push('  Columns:');
-      for (const [name, def] of Object.entries(this.columns)) {
-        lines.push(`    - ${name}: ${def.type ?? 'string'} (nullable: ${def.nullable ?? true})`);
+      for (const def of columnDefs) {
+        lines.push(`    - ${def.name}: ${def.type} (nullable: ${def.nullable})`);
       }
     }
 
-    if (this.indexes && this.indexes.length > 0) {
+    const indexes = normalizeModelIndexes(this.indexes, this.tableName || 'records');
+    if (indexes.length > 0) {
       lines.push('  Indexes:');
-      for (const idx of this.indexes) {
-        lines.push(`    - ${idx.name || 'unnamed'}: on [${idx.keyPath}] (unique: ${Boolean(idx.unique)})`);
+      for (const idx of indexes) {
+        lines.push(`    - ${idx.name}: on [${idx.keyPath}] (unique: ${idx.unique})`);
       }
     }
 

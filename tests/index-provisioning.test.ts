@@ -142,7 +142,9 @@ describe('Sync SQL Index Provisioning', () => {
           priority: { type: 'integer' }
         };
         static indexes = [
-          { name: 'idx_tasks_priority', keyPath: 'priority' }
+          { name: 'idx_tasks_priority', keyPath: 'priority' },
+          { name: 'idx_tasks_status_legacy', columns: ['status'] },
+          { name: 'idx_tasks_user_created', keyPath: ['userId', 'createdAt'], unique: true }
         ];
       }
 
@@ -177,9 +179,14 @@ describe('Sync SQL Index Provisioning', () => {
       (db as any).db = mockDb;
 
       await db.sync('indexed_tasks', mockAdapter as any);
-      expect(capturedIndexes.length).toBe(1);
+      expect(capturedIndexes.length).toBe(3);
       expect(capturedIndexes[0].name).toBe('idx_tasks_priority');
       expect(capturedIndexes[0].columns).toEqual(['priority']);
+      expect(capturedIndexes[1].name).toBe('idx_tasks_status_legacy');
+      expect(capturedIndexes[1].columns).toEqual(['status']);
+      expect(capturedIndexes[2].name).toBe('idx_tasks_user_created');
+      expect(capturedIndexes[2].columns).toEqual(['userId', 'createdAt']);
+      expect(capturedIndexes[2].unique).toBe(true);
     });
   });
 });
