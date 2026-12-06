@@ -278,6 +278,72 @@ erDiagram
       expect(source).toContain("{ name: 'idx_memberships_user_org', keyPath: ['userId', 'organizationId'] },");
     });
 
+    it('does not emit duplicate index names when a unique column reuses an explicit conventional name', () => {
+      const erd: ERDDocument = {
+        entities: [
+          {
+            name: 'users',
+            columns: [
+              { name: 'id', type: 'string', primaryKey: true, nullable: false },
+              { name: 'email', type: 'string', unique: true }
+            ],
+            indexes: [
+              { name: 'idx_users_email', columns: ['email'] }
+            ]
+          }
+        ],
+        relationships: []
+      };
+
+      const source = generateModels(erd, { language: 'typescript' }).get('user.ts')!;
+      expect(source.match(/name: 'idx_users_email'/g)).toHaveLength(1);
+      expect(source).toContain("{ name: 'idx_users_email', keyPath: 'email', unique: true },");
+    });
+
+    it('throws when the conventional synthesized name is taken by different columns', () => {
+      const erd: ERDDocument = {
+        entities: [
+          {
+            name: 'users',
+            columns: [
+              { name: 'id', type: 'string', primaryKey: true, nullable: false },
+              { name: 'email', type: 'string', unique: true },
+              { name: 'login', type: 'string' }
+            ],
+            indexes: [
+              { name: 'idx_users_email', columns: ['login'] }
+            ]
+          }
+        ],
+        relationships: []
+      };
+
+      expect(() => generateModels(erd, { language: 'typescript' }))
+        .toThrow(/Cannot synthesize unique index for table "users" column "email".*idx_users_email.*login/s);
+    });
+
+    it('does not synthesize a redundant unique index when the column is already uniquely indexed', () => {
+      const erd: ERDDocument = {
+        entities: [
+          {
+            name: 'users',
+            columns: [
+              { name: 'id', type: 'string', primaryKey: true, nullable: false },
+              { name: 'email', type: 'string', unique: true }
+            ],
+            indexes: [
+              { name: 'users_email_unique', columns: ['email'], unique: true }
+            ]
+          }
+        ],
+        relationships: []
+      };
+
+      const source = generateModels(erd, { language: 'typescript' }).get('user.ts')!;
+      expect(source).not.toContain('idx_users_email');
+      expect(source).toContain("{ name: 'users_email_unique', keyPath: 'email', unique: true },");
+    });
+
     it('generated model shape round-trips through getColumnDefs', () => {
       class GeneratedUserShape extends ActiveRecord {
         static tableName = 'users';

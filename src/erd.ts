@@ -858,17 +858,54 @@ export function generateModels(
     }
 
     // Indexes
-    const modelIndexes = (entity.indexes ?? []).filter(
-      idx => Array.isArray(idx.columns) && idx.columns.length > 0
-    );
+    const modelIndexes: ERDIndex[] = [];
+    const usedIndexNames = new Set<string>();
+    for (const rawIndex of entity.indexes ?? []) {
+      if (!Array.isArray(rawIndex.columns)) continue;
+      const columns = rawIndex.columns.filter(c => typeof c === 'string' && c.length > 0);
+      if (columns.length === 0) continue;
+      const name = rawIndex.name && rawIndex.name.length > 0
+        ? rawIndex.name
+        : `idx_${tableName}_${columns.join('_')}`;
+      const existing = modelIndexes.find(idx => idx.name === name);
+      if (existing) {
+        if (existing.columns.join('\u0000') !== columns.join('\u0000')) {
+          throw new Error(
+            `Duplicate index name "${name}" on table "${tableName}": ` +
+            `declared for columns [${existing.columns.join(', ')}] and [${columns.join(', ')}]. ` +
+            `Give each index a distinct name.`
+          );
+        }
+        if (rawIndex.unique) existing.unique = true;
+        continue;
+      }
+      usedIndexNames.add(name);
+      modelIndexes.push({ name, columns, unique: Boolean(rawIndex.unique) });
+    }
     for (const col of entity.columns) {
       if (!col.unique || col.primaryKey) continue;
-      const alreadyIndexed = modelIndexes.some(
+      const alreadyUnique = modelIndexes.some(
         idx => idx.unique && idx.columns.length === 1 && idx.columns[0] === col.name
       );
-      if (!alreadyIndexed) {
-        modelIndexes.push({ columns: [col.name], unique: true });
+      if (alreadyUnique) continue;
+      const conventionalName = `idx_${tableName}_${col.name}`;
+      const conflicting = usedIndexNames.has(conventionalName)
+        ? modelIndexes.find(idx => idx.name === conventionalName)
+        : undefined;
+      if (conflicting) {
+        if (conflicting.columns.length === 1 && conflicting.columns[0] === col.name) {
+          conflicting.unique = true;
+          continue;
+        }
+        throw new Error(
+          `Cannot synthesize unique index for table "${tableName}" column "${col.name}": ` +
+          `the conventional index name "${conventionalName}" is already used by an index on columns ` +
+          `[${conflicting.columns.join(', ')}]. Rename or remove that index, or declare a unique index ` +
+          `for "${col.name}" under a different name.`
+        );
       }
+      modelIndexes.push({ name: conventionalName, columns: [col.name], unique: true });
+      usedIndexNames.add(conventionalName);
     }
 
     if (modelIndexes.length > 0) {
