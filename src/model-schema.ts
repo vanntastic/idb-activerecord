@@ -54,21 +54,38 @@ function stringsOnly(value: unknown): string[] {
   return value.filter((column): column is string => typeof column === 'string' && column.length > 0);
 }
 
-function normalizedIndexColumns(rawIndex: unknown): string[] {
+function normalizedIndexColumns(rawIndex: unknown, tableName: string): string[] {
   if (!rawIndex || typeof rawIndex !== 'object') return [];
-  const index = rawIndex as { keyPath?: unknown; columns?: unknown };
+  const index = rawIndex as { keyPath?: unknown; columns?: unknown; name?: unknown };
   if (typeof index.keyPath === 'string' && index.keyPath.length > 0) {
     return [index.keyPath];
   }
-  const keyPathColumns = stringsOnly(index.keyPath);
-  if (keyPathColumns.length > 0) return keyPathColumns;
+  if (Array.isArray(index.keyPath)) {
+    const invalidPosition = index.keyPath.findIndex(
+      (entry) => typeof entry !== 'string' || entry.length === 0
+    );
+    if (invalidPosition !== -1) {
+      const offending = index.keyPath[invalidPosition];
+      const offendingDescription = offending === undefined ? 'undefined' : JSON.stringify(offending);
+      const indexDescription = typeof index.name === 'string' && index.name.length > 0
+        ? `index "${index.name}"`
+        : 'an index';
+      throw new Error(
+        `Invalid keyPath for ${indexDescription} on table "${tableName}": ` +
+        `member at position ${invalidPosition} is ${offendingDescription}, but every keyPath member ` +
+        `must be a non-empty string. Use a string or an array of non-empty column names, or omit ` +
+        `keyPath and declare columns instead.`
+      );
+    }
+    if (index.keyPath.length > 0) return [...index.keyPath];
+  }
   return stringsOnly(index.columns);
 }
 
 export function normalizeModelIndexes(indexes: unknown, tableName: string): NormalizedModelIndex[] {
   if (!Array.isArray(indexes)) return [];
   return indexes.flatMap((rawIndex) => {
-    const columns = normalizedIndexColumns(rawIndex);
+    const columns = normalizedIndexColumns(rawIndex, tableName);
     if (columns.length === 0) return [];
     const rawName = rawIndex && typeof rawIndex === 'object'
       ? (rawIndex as { name?: unknown }).name
